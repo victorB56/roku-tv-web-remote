@@ -9,6 +9,29 @@ const RCA_SEVERITY = {
   KEY_HOLD_WATCHDOG_CUT: 'warn',
   SSDP_MULTICAST_BLOCKED: 'info',
   DHCP_IP_DRIFT_HEALED: 'info',
+  FIRETV_PIN_REQUIRED: 'danger',
+  FIRETV_PIN_INVALID: 'warn',
+  FIRETV_USB_POWER_SUSPECTED: 'warn',
+  FIRETV_ADB_UNAUTHORIZED: 'warn',
+  FIRETV_REQUEST_FAILED: 'danger',
+  FIRETV_VOLUME_UNSUPPORTED: 'info',
+  FIRETV_VEGA_OS_UNSUPPORTED: 'danger',
+  FEATURE_UNSUPPORTED_FOR_DEVICE: 'warn',
+};
+
+const DEVICE_KIND_LABELS = {
+  roku_ecp: 'Roku TV',
+  fire_tv: 'Fire TV Stick',
+};
+
+const PROTOCOL_MODE_LABELS = {
+  ecp_8060: 'ECP :8060',
+  lightning_pin: 'Lightning :8080 (PIN)',
+  firetv_lightning_8080: 'Lightning :8080 (PIN)',
+  adb_only: 'ADB :5555',
+  firetv_adb_5555: 'ADB :5555',
+  hybrid: 'Híbrido :8080 + ADB :5555',
+  firetv_hybrid: 'Híbrido :8080 + ADB :5555',
 };
 
 /**
@@ -18,7 +41,7 @@ const RCA_SEVERITY = {
  * - Rediscover TV (`POST /api/discover`)
  * - QR LAN modal rendering `/api/lan-info` SVG safely
  */
-export function initDiagnosticsFeature({ transport, store, onRcaError }) {
+export function initDiagnosticsFeature({ transport, store, onRcaError, onOpenSetup }) {
   // RCA Banner elements
   const banner = document.getElementById('rca-banner');
   const bannerCode = document.getElementById('rca-banner-code');
@@ -31,6 +54,7 @@ export function initDiagnosticsFeature({ transport, store, onRcaError }) {
   // Diagnostics panel elements
   const diagTvIp = document.getElementById('diag-tv-ip');
   const diagRtt = document.getElementById('diag-rtt');
+  const diagDeviceProtocol = document.getElementById('diag-device-protocol');
   const diagEcpMode = document.getElementById('diag-ecp-mode');
   const diagPowerMode = document.getElementById('diag-power-mode');
   const diagDiscovery = document.getElementById('diag-discovery-method');
@@ -71,7 +95,22 @@ export function initDiagnosticsFeature({ transport, store, onRcaError }) {
       bannerEvidence.hidden = !alert.evidence;
     }
     if (bannerCta) {
-      bannerCta.hidden = code !== 'TV_DEEP_SLEEP_WOWLAN';
+      if (code === 'TV_DEEP_SLEEP_WOWLAN') {
+        bannerCta.hidden = false;
+        bannerCta.textContent = 'Encender (WoWLAN)';
+        bannerCta.dataset.action = 'wake';
+      } else if (code === 'FIRETV_PIN_REQUIRED' || code === 'FIRETV_PIN_INVALID') {
+        bannerCta.hidden = false;
+        bannerCta.textContent = 'Vincular PIN';
+        bannerCta.dataset.action = 'setup-pin';
+      } else if (code === 'FIRETV_ADB_UNAUTHORIZED') {
+        bannerCta.hidden = false;
+        bannerCta.textContent = 'Autorizar ADB';
+        bannerCta.dataset.action = 'setup-adb';
+      } else {
+        bannerCta.hidden = true;
+        bannerCta.dataset.action = '';
+      }
     }
   };
 
@@ -81,6 +120,18 @@ export function initDiagnosticsFeature({ transport, store, onRcaError }) {
 
   bannerCta?.addEventListener('click', async () => {
     haptic(16);
+    const action = bannerCta.dataset.action;
+    if (action === 'setup-pin') {
+      store.setRcaAlert(null);
+      onOpenSetup?.({ openAdb: false });
+      return;
+    }
+    if (action === 'setup-adb') {
+      store.setRcaAlert(null);
+      onOpenSetup?.({ openAdb: true });
+      return;
+    }
+
     showToast('Enviando Magic Packet WoWLAN (hasta 10 s)…');
     try {
       await transport.setPower('on');
@@ -97,7 +148,14 @@ export function initDiagnosticsFeature({ transport, store, onRcaError }) {
 
     if (diagTvIp) diagTvIp.textContent = diag.tv_ip || 'No resuelta';
     if (diagRtt) diagRtt.textContent = typeof diag.rtt_ms === 'number' ? `${diag.rtt_ms} ms` : '—';
-    if (diagEcpMode) diagEcpMode.textContent = diag.ecp_mode || '—';
+    if (diagDeviceProtocol) {
+      const kindLabel = DEVICE_KIND_LABELS[diag.device_kind] || diag.device_kind || 'Roku TV';
+      const protoLabel = PROTOCOL_MODE_LABELS[diag.protocol_mode] || diag.protocol_mode || 'ECP :8060';
+      diagDeviceProtocol.textContent = `${kindLabel} · ${protoLabel}`;
+    }
+    if (diagEcpMode) {
+      diagEcpMode.textContent = diag.pairing_status || diag.ecp_mode || '—';
+    }
     if (diagPowerMode) diagPowerMode.textContent = diag.power_mode || (diag.online ? 'PowerOn' : 'Offline');
     if (diagDiscovery) diagDiscovery.textContent = diag.discovery_method || '—';
     if (diagClientsCache) {
@@ -125,7 +183,8 @@ export function initDiagnosticsFeature({ transport, store, onRcaError }) {
 
       const codeSpan = document.createElement('span');
       codeSpan.className = 'incident-item__code';
-      codeSpan.textContent = `${inc.code} · ${inc.layer || ''}`;
+      const roomTag = inc.device_room ? ` · ${inc.device_room}` : '';
+      codeSpan.textContent = `${inc.code} · ${inc.layer || ''}${roomTag}`;
 
       const timeSpan = document.createElement('span');
       timeSpan.className = 'incident-item__time';
@@ -164,7 +223,7 @@ export function initDiagnosticsFeature({ transport, store, onRcaError }) {
   btnDiscover?.addEventListener('click', async () => {
     haptic(14);
     btnDiscover.disabled = true;
-    showToast('Buscando Hisense Roku TV en la LAN…');
+    showToast('Buscando dispositivo en la LAN…');
     try {
       const res = await transport.discover();
       if (res?.found) {

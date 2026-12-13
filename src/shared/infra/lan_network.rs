@@ -1,27 +1,73 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use reqwest::Client;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 
 use crate::shared::domain::rca::{AppError, DiagnosticIncident};
 use crate::shared::domain::tv_identity::{MacAddress, PrivateIpv4};
-use crate::shared::ports::LanDiscoveryPort;
+use crate::shared::ports::{DialDeviceDesc, LanDiscoveryPort};
 
 const SSDP_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const SSDP_PORT: u16 = 1900;
-const SSDP_M_SEARCH: &[u8] =
+const SSDP_M_SEARCH_ROKU: &[u8] =
     b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: roku:ecp\r\n\r\n";
+const SSDP_M_SEARCH_DIAL: &[u8] =
+    b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:dial-multiscreen-org:service:dial:1\r\n\r\n";
 
-pub struct SystemLanDiscovery;
+pub struct SystemLanDiscovery {
+    http_client: Client,
+}
 
 impl SystemLanDiscovery {
     pub fn new() -> Self {
-        Self
+        let http_client = Client::builder()
+            .http1_only()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self { http_client }
+    }
+
+    fn build_ssdp_udp(local_ip: Option<Ipv4Addr>) -> Result<UdpSocket, AppError> {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| {
+            AppError::from(DiagnosticIncident::ecp_request_failed(
+                "ssdp_socket",
+                e.to_string(),
+            ))
+        })?;
+        let _ = socket.set_reuse_address(true);
+        let bind_ip = local_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let bind_addr = SocketAddrV4::new(bind_ip, 0);
+        socket.bind(&bind_addr.into()).map_err(|e| {
+            AppError::from(DiagnosticIncident::ecp_request_failed(
+                "ssdp_bind",
+                e.to_string(),
+            ))
+        })?;
+        if let Some(ip) = local_ip {
+            let _ = socket.set_multicast_if_v4(&ip);
+        }
+        socket.set_nonblocking(true).map_err(|e| {
+            AppError::from(DiagnosticIncident::ecp_request_failed(
+                "ssdp_nonblocking",
+                e.to_string(),
+            ))
+        })?;
+
+        let std_sock: std::net::UdpSocket = socket.into();
+        UdpSocket::from_std(std_sock).map_err(|e| {
+            AppError::from(DiagnosticIncident::ecp_request_failed(
+                "ssdp_tokio_udp",
+                e.to_string(),
+            ))
+        })
     }
 }
 
@@ -54,41 +100,9 @@ impl LanDiscoveryPort for SystemLanDiscovery {
         local_ip: Option<Ipv4Addr>,
         timeout_ms: u64,
     ) -> Result<Vec<PrivateIpv4>, AppError> {
-        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| {
-            AppError::from(DiagnosticIncident::ecp_request_failed(
-                "ssdp_socket",
-                e.to_string(),
-            ))
-        })?;
-        let _ = socket.set_reuse_address(true);
-        let bind_ip = local_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
-        let bind_addr = SocketAddrV4::new(bind_ip, 0);
-        socket.bind(&bind_addr.into()).map_err(|e| {
-            AppError::from(DiagnosticIncident::ecp_request_failed(
-                "ssdp_bind",
-                e.to_string(),
-            ))
-        })?;
-        if let Some(ip) = local_ip {
-            let _ = socket.set_multicast_if_v4(&ip);
-        }
-        socket.set_nonblocking(true).map_err(|e| {
-            AppError::from(DiagnosticIncident::ecp_request_failed(
-                "ssdp_nonblocking",
-                e.to_string(),
-            ))
-        })?;
-
-        let std_sock: std::net::UdpSocket = socket.into();
-        let udp = UdpSocket::from_std(std_sock).map_err(|e| {
-            AppError::from(DiagnosticIncident::ecp_request_failed(
-                "ssdp_tokio_udp",
-                e.to_string(),
-            ))
-        })?;
-
+        let udp = Self::build_ssdp_udp(local_ip)?;
         let dest = SocketAddr::V4(SocketAddrV4::new(SSDP_MULTICAST_ADDR, SSDP_PORT));
-        let _ = udp.send_to(SSDP_M_SEARCH, dest).await;
+        let _ = udp.send_to(SSDP_M_SEARCH_ROKU, dest).await;
 
         let mut found = HashSet::new();
         let mut buf = [0u8; 2048];
@@ -113,6 +127,83 @@ impl LanDiscoveryPort for SystemLanDiscovery {
         }
 
         Ok(found.into_iter().collect())
+    }
+
+    async fn ssdp_discover_dial(
+        &self,
+        local_ip: Option<Ipv4Addr>,
+        timeout_ms: u64,
+    ) -> Result<Vec<DialDeviceDesc>, AppError> {
+        let udp = Self::build_ssdp_udp(local_ip)?;
+        let dest = SocketAddr::V4(SocketAddrV4::new(SSDP_MULTICAST_ADDR, SSDP_PORT));
+        let _ = udp.send_to(SSDP_M_SEARCH_DIAL, dest).await;
+
+        let mut raw_hits: HashMap<PrivateIpv4, (String, Option<String>)> = HashMap::new();
+        let mut buf = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, udp.recv_from(&mut buf)).await {
+                Ok(Ok((len, peer))) => {
+                    let text = String::from_utf8_lossy(&buf[..len]);
+                    let location = extract_ssdp_header(&text, "location");
+                    let wakeup_mac = extract_wakeup_mac(&text);
+                    let ip_opt = extract_location_ipv4(&text).or_else(|| match peer.ip() {
+                        IpAddr::V4(v4) => Some(v4),
+                        IpAddr::V6(_) => None,
+                    });
+                    if let Some(v4) = ip_opt {
+                        if let Ok(private_ip) = PrivateIpv4::new(v4) {
+                            let loc = location.unwrap_or_else(|| {
+                                format!("http://{private_ip}:8009/ssdp/device-desc.xml")
+                            });
+                            raw_hits
+                                .entry(private_ip)
+                                .or_insert((loc, wakeup_mac));
+                        }
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+
+        let mut results = Vec::with_capacity(raw_hits.len());
+        for (ip, (location_url, wakeup_mac)) in raw_hits {
+            let mut desc = DialDeviceDesc {
+                ip,
+                location_url: location_url.clone(),
+                friendly_name: None,
+                manufacturer: None,
+                model_name: None,
+                udn: None,
+                wakeup_mac,
+            };
+
+            // Strictly validate that LOCATION URL points to RFC-1918 before fetching UPnP XML.
+            let safe_to_fetch = url::Url::parse(&location_url)
+                .ok()
+                .and_then(|u| u.host_str().and_then(|h| h.parse::<Ipv4Addr>().ok()))
+                .is_some_and(|v4| PrivateIpv4::new(v4).is_ok());
+
+            if safe_to_fetch {
+                if let Ok(resp) = self.http_client.get(&location_url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(xml) = resp.text().await {
+                            if let Some(parsed) = parse_dial_upnp_xml(ip, &location_url, &xml) {
+                                desc.friendly_name = parsed.friendly_name;
+                                desc.manufacturer = parsed.manufacturer;
+                                desc.model_name = parsed.model_name;
+                                desc.udn = parsed.udn;
+                            }
+                        }
+                    }
+                }
+            }
+            results.push(desc);
+        }
+
+        Ok(results)
     }
 
     async fn arp_lookup_by_mac(&self, mac: &MacAddress) -> Result<Option<PrivateIpv4>, AppError> {
@@ -156,57 +247,110 @@ impl LanDiscoveryPort for SystemLanDiscovery {
         local_ip: PrivateIpv4,
         timeout_ms: u64,
     ) -> Result<Vec<PrivateIpv4>, AppError> {
+        let hits = self.scan_subnet_ports(local_ip, &[8060], timeout_ms).await?;
+        Ok(hits.into_iter().map(|(ip, _)| ip).collect())
+    }
+
+    async fn scan_subnet_ports(
+        &self,
+        local_ip: PrivateIpv4,
+        ports: &[u16],
+        timeout_ms: u64,
+    ) -> Result<Vec<(PrivateIpv4, u16)>, AppError> {
         let hosts = local_ip.subnet_24_hosts();
         let semaphore = Arc::new(Semaphore::new(64));
-        let mut handles = Vec::with_capacity(hosts.len());
+        let mut handles = Vec::with_capacity(hosts.len() * ports.len());
 
         for ip in hosts {
-            let sem = semaphore.clone();
-            handles.push(tokio::spawn(async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return None;
-                };
-                let addr = SocketAddr::V4(SocketAddrV4::new(ip.inner(), 8060));
-                match tokio::time::timeout(
-                    Duration::from_millis(timeout_ms),
-                    TcpStream::connect(addr),
-                )
-                .await
-                {
-                    Ok(Ok(_stream)) => Some(ip),
-                    _ => None,
-                }
-            }));
+            for &port in ports {
+                let sem = semaphore.clone();
+                handles.push(tokio::spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return None;
+                    };
+                    let addr = SocketAddr::V4(SocketAddrV4::new(ip.inner(), port));
+                    match tokio::time::timeout(
+                        Duration::from_millis(timeout_ms),
+                        TcpStream::connect(addr),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_stream)) => Some((ip, port)),
+                        _ => None,
+                    }
+                }));
+            }
         }
 
         let mut responsive = Vec::new();
         for handle in handles {
-            if let Ok(Some(ip)) = handle.await {
-                responsive.push(ip);
+            if let Ok(Some(hit)) = handle.await {
+                responsive.push(hit);
             }
         }
         Ok(responsive)
     }
 }
 
-fn extract_location_ipv4(ssdp_response: &str) -> Option<Ipv4Addr> {
+fn extract_ssdp_header(ssdp_response: &str, name_lower: &str) -> Option<String> {
     for line in ssdp_response.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("LOCATION:")
-            .or_else(|| trimmed.strip_prefix("Location:"))
-            .or_else(|| trimmed.strip_prefix("location:"))
-        {
-            if let Ok(url) = url::Url::parse(rest.trim()) {
-                if let Some(host) = url.host_str() {
-                    if let Ok(ip) = host.parse::<Ipv4Addr>() {
-                        return Some(ip);
-                    }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name_lower) {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
                 }
             }
         }
     }
     None
+}
+
+fn extract_location_ipv4(ssdp_response: &str) -> Option<Ipv4Addr> {
+    let loc = extract_ssdp_header(ssdp_response, "location")?;
+    let url = url::Url::parse(&loc).ok()?;
+    let host = url.host_str()?;
+    host.parse::<Ipv4Addr>().ok()
+}
+
+fn extract_wakeup_mac(ssdp_response: &str) -> Option<String> {
+    let wakeup = extract_ssdp_header(ssdp_response, "wakeup")?;
+    for part in wakeup.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("mac") {
+                if let Ok(mac) = MacAddress::parse(v.trim()) {
+                    return Some(mac.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_dial_upnp_xml(
+    ip: PrivateIpv4,
+    location_url: &str,
+    xml: &str,
+) -> Option<DialDeviceDesc> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let text_of = |tag: &str| -> Option<String> {
+        doc.descendants()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(tag))
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+
+    Some(DialDeviceDesc {
+        ip,
+        location_url: location_url.to_string(),
+        friendly_name: text_of("friendlyName"),
+        manufacturer: text_of("manufacturer"),
+        model_name: text_of("modelName"),
+        udn: text_of("UDN"),
+        wakeup_mac: None,
+    })
 }
 
 #[allow(dead_code)]
@@ -264,11 +408,38 @@ Interface: 192.168.1.10 --- 0x5
     }
 
     #[test]
-    fn extracts_ssdp_location_ip() {
-        let resp = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.100:8060/\r\nST: roku:ecp\r\n";
+    fn extracts_ssdp_location_ip_and_wakeup_mac() {
+        let resp = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.105:8009/upnp/dev/abc/desc\r\nWAKEUP: MAC=AA:BB:CC:DD:EE:02;Timeout=10\r\nST: urn:dial-multiscreen-org:service:dial:1\r\n";
         assert_eq!(
             extract_location_ipv4(resp),
-            Some(Ipv4Addr::new(192, 168, 1, 100))
+            Some(Ipv4Addr::new(192, 168, 1, 105))
+        );
+        assert_eq!(
+            extract_wakeup_mac(resp).as_deref(),
+            Some("aa:bb:cc:dd:ee:02")
+        );
+    }
+
+    #[test]
+    fn parses_amazon_firetv_dial_upnp_xml() {
+        let xml = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <friendlyName>Fire TV Stick 4K</friendlyName>
+    <manufacturer>Amazon</manufacturer>
+    <modelName>AFTKA</modelName>
+    <UDN>uuid:00000000-0000-0000-0000-000000000002</UDN>
+  </device>
+</root>"#;
+        let ip = PrivateIpv4::parse("192.168.1.105").unwrap();
+        let desc = parse_dial_upnp_xml(ip, "http://192.168.1.105:8009/desc", xml).unwrap();
+        assert!(desc.is_amazon_fire_tv());
+        assert_eq!(desc.friendly_name.as_deref(), Some("Fire TV Stick 4K"));
+        assert_eq!(desc.manufacturer.as_deref(), Some("Amazon"));
+        assert_eq!(desc.model_name.as_deref(), Some("AFTKA"));
+        assert_eq!(
+            desc.udn.as_deref(),
+            Some("uuid:00000000-0000-0000-0000-000000000002")
         );
     }
 }

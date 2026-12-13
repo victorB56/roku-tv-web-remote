@@ -11,13 +11,15 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use crate::app_state::{AppConfig, AppState};
-use crate::shared::domain::tv_identity::{MacAddress, PrivateIpv4};
 use crate::shared::infra::ecp_reqwest::ReqwestEcpGateway;
 use crate::shared::infra::file_storage::FileStorage;
+use crate::shared::infra::firetv_lightning::FireTvLightningGateway;
 use crate::shared::infra::lan_network::SystemLanDiscovery;
 use crate::shared::infra::rca_recorder::RcaRecorder;
 use crate::shared::infra::wol_socket::UdpWolSender;
-use crate::shared::ports::{DiagnosticsPort, EcpGateway, LanDiscoveryPort, StoragePort, WolPort};
+use crate::shared::ports::{
+    DiagnosticsPort, EcpGateway, FireTvGateway, LanDiscoveryPort, StoragePort, WolPort,
+};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -43,31 +45,46 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let firetv: Arc<dyn FireTvGateway> = match FireTvLightningGateway::new() {
+        Ok(gw) => Arc::new(gw),
+        Err(err) => {
+            tracing::error!("No se pudo inicializar FireTvLightningGateway: {:?}", err);
+            return ExitCode::FAILURE;
+        }
+    };
     let lan: Arc<dyn LanDiscoveryPort> = Arc::new(SystemLanDiscovery::new());
     let wol: Arc<dyn WolPort> = Arc::new(UdpWolSender::new());
     let storage: Arc<dyn StoragePort> = Arc::new(FileStorage::new(config.data_dir.clone()));
     let diagnostics: Arc<dyn DiagnosticsPort> = Arc::new(RcaRecorder::new());
 
-    let state = AppState::new(config.clone(), ecp, lan.clone(), wol, storage.clone(), diagnostics);
+    let state = AppState::new(
+        config.clone(),
+        ecp,
+        firetv,
+        lan.clone(),
+        wol,
+        storage.clone(),
+        diagnostics,
+    );
 
-    // Hydrate persisted device identity from ./data/device.json if present
-    if let Ok(Some(persisted)) = storage.load_device().await {
-        let mut tv = state.tv.write().await;
-        if let Ok(ip) = PrivateIpv4::parse(&persisted.ip) {
-            tv.ip = Some(ip);
+    // Hydrate Multi-TV registry from ./data/devices.json (with automatic v1 device.json -> v2 migration)
+    match storage.load_devices_file().await {
+        Ok(Some(file)) => {
+            let count = file.devices.len();
+            let active = file.active_device_id.clone();
+            state.registry.write().await.hydrate_from_file(file);
+            tracing::info!(
+                devices = count,
+                active_device_id = ?active,
+                "Registro Multi-TV hidratado desde almacenamiento local"
+            );
         }
-        if let Some(mac_str) = persisted.mac.as_deref() {
-            if let Ok(mac) = MacAddress::parse(mac_str) {
-                tv.mac = Some(mac);
-            }
+        Ok(None) => {
+            tracing::info!("Sin dispositivos persistidos aún (esperando Setup inicial o env)");
         }
-        if let Some(serial) = persisted.serial {
-            tv.serial = Some(serial);
+        Err(err) => {
+            tracing::warn!("Error cargando data/devices.json: {:?}", err);
         }
-        tv.room = persisted.room;
-        tv.configured = true;
-        tv.discovery_method = persisted.last_discovery_method;
-        tracing::info!(ip = ?tv.ip, room = ?tv.room, "Identidad Roku hidratada desde almacenamiento local");
     }
 
     let app = features::build_router(state.clone());
@@ -83,7 +100,7 @@ async fn main() -> ExitCode {
 
     let lan_ip = lan.detect_local_lan_ip().await;
     tracing::info!("==================================================");
-    tracing::info!("  Roku TV Web Remote (roku-web) iniciado");
+    tracing::info!("  Multi-TV Web Hub (roku-web: Roku + Fire TV)");
     tracing::info!("  Local : http://127.0.0.1:{}", config.port);
     if let Some(ip) = lan_ip {
         tracing::info!("  LAN   : http://{}:{}", ip, config.port);

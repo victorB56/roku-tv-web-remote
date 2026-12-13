@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::extract::State;
 use axum::routing::get;
@@ -8,7 +9,7 @@ use serde::Serialize;
 use crate::app_state::AppState;
 use crate::features::discovery::{format_ecp_mode, format_power_mode};
 use crate::shared::domain::rca::DiagnosticIncident;
-use crate::shared::domain::tv_identity::DiscoveryMethod;
+use crate::shared::domain::tv_identity::{DeviceKind, DiscoveryMethod, FireTvProtocolMode};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -25,6 +26,10 @@ pub struct HealthResponse {
 
 #[derive(Debug, Serialize)]
 pub struct DiagnosticsResponse {
+    pub active_device_id: Option<String>,
+    pub device_kind: Option<DeviceKind>,
+    pub protocol_mode: String,
+    pub pairing_status: String,
     pub tv_ip: Option<String>,
     pub online: bool,
     pub rtt_ms: Option<u64>,
@@ -46,37 +51,119 @@ async fn get_health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> 
 }
 
 async fn get_diagnostics(State(state): State<Arc<AppState>>) -> Json<DiagnosticsResponse> {
-    let ip_opt = state.tv.read().await.ip;
-    if let Some(ip) = ip_opt {
-        if let Ok(rtt) = state.ecp.probe_rtt_ms(ip).await {
-            state.diagnostics.set_last_rtt_ms(rtt);
+    let active = state.active_device().await;
+
+    // Best-effort RTT probe for active device
+    if let Some(ref dev) = active {
+        if let Some(ip) = dev.ip {
+            match dev.kind {
+                DeviceKind::RokuEcp => {
+                    if let Ok(rtt) = state.ecp.probe_rtt_ms(ip).await {
+                        state.diagnostics.set_last_rtt_ms(rtt);
+                    }
+                }
+                DeviceKind::FireTv => {
+                    if let Some(tok) = dev
+                        .firetv_config
+                        .as_ref()
+                        .and_then(|c| c.client_token.as_deref())
+                        .filter(|t| !t.trim().is_empty())
+                    {
+                        if let Ok(st) = state.firetv.get_status(ip, tok).await {
+                            state.diagnostics.set_last_rtt_ms(st.rtt_ms);
+                        }
+                    } else {
+                        let started = Instant::now();
+                        if state.firetv.probe_reachable(ip, 450).await {
+                            state
+                                .diagnostics
+                                .set_last_rtt_ms(started.elapsed().as_millis() as u64);
+                        }
+                    }
+                }
+            }
         }
     }
 
-    let (tv_ip, online, ecp_mode, power_mode, discovery_method) = {
-        let tv = state.tv.read().await;
-        let ecp = tv
-            .device_info
-            .as_ref()
-            .map(|d| format_ecp_mode(&d.ecp_setting_mode))
-            .unwrap_or_else(|| "unknown".to_string());
-        let power = tv
-            .device_info
-            .as_ref()
-            .map(|d| format_power_mode(&d.power_mode))
-            .unwrap_or_else(|| "Unknown".to_string());
-        (
-            tv.ip.map(|i| i.to_string()),
-            tv.online,
-            ecp,
-            power,
-            tv.discovery_method,
-        )
+    let (
+        active_device_id,
+        device_kind,
+        protocol_mode,
+        pairing_status,
+        tv_ip,
+        online,
+        ecp_mode,
+        power_mode,
+        discovery_method,
+    ) = match active {
+        Some(dev) => {
+            let (proto, pairing, ecp) = match dev.kind {
+                DeviceKind::RokuEcp => {
+                    let ecp_str = dev
+                        .device_info
+                        .as_ref()
+                        .map(|d| format_ecp_mode(&d.ecp_setting_mode))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    (
+                        "ecp_8060".to_string(),
+                        "not_required".to_string(),
+                        ecp_str,
+                    )
+                }
+                DeviceKind::FireTv => {
+                    let cfg = dev.firetv_config.as_ref();
+                    let has_tok = cfg.is_some_and(|c| c.has_client_token());
+                    let adb_auth = cfg.is_some_and(|c| c.adb_enabled && c.adb_authorized);
+                    let proto = match cfg.map(|c| c.protocol_mode).unwrap_or_default() {
+                        FireTvProtocolMode::LightningPin => "firetv_lightning_8080",
+                        FireTvProtocolMode::AdbOnly => "firetv_adb_5555",
+                        FireTvProtocolMode::Hybrid => "firetv_hybrid",
+                    };
+                    let pairing = match (has_tok, adb_auth) {
+                        (true, true) => "paired_hybrid",
+                        (true, false) => "paired",
+                        (false, true) => "adb_only",
+                        (false, false) => "pin_required",
+                    };
+                    (
+                        proto.to_string(),
+                        pairing.to_string(),
+                        "firetv_lightning".to_string(),
+                    )
+                }
+            };
+            (
+                Some(dev.id),
+                Some(dev.kind),
+                proto,
+                pairing,
+                dev.ip.map(|i| i.to_string()),
+                dev.online,
+                ecp,
+                format_power_mode(&dev.power_mode),
+                dev.discovery_method,
+            )
+        }
+        None => (
+            None,
+            None,
+            "unconfigured".to_string(),
+            "not_configured".to_string(),
+            None,
+            false,
+            "unknown".to_string(),
+            "Unknown".to_string(),
+            DiscoveryMethod::Unknown,
+        ),
     };
 
     let icon_cache_count = state.storage.icon_cache_count().await;
 
     Json(DiagnosticsResponse {
+        active_device_id,
+        device_kind,
+        protocol_mode,
+        pairing_status,
         tv_ip,
         online,
         rtt_ms: state.diagnostics.last_rtt_ms(),

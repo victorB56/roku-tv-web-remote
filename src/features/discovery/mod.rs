@@ -1,20 +1,25 @@
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::State;
-use axum::routing::{get, post};
+use axum::extract::{Path, Query, State};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use crate::app_state::AppState;
-use crate::features::telemetry_sse::build_state_payload;
+use crate::app_state::{AppState, DeviceRuntimeState, DeviceSummary};
+use crate::features::telemetry_sse::{
+    build_audio_payload, build_state_payload, build_timer_payload,
+};
 use crate::shared::domain::rca::{AppError, DiagnosticIncident};
 use crate::shared::domain::tv_identity::{
-    DeviceInfo, DiscoveryMethod, MacAddress, PersistedDevice, PrivateIpv4,
+    slugify_device_id, DeviceInfo, DeviceKind, DiscoveryMethod, EcpSettingMode, FireTvConfig,
+    FireTvProtocolMode, MacAddress, PowerMode, PrivateIpv4,
 };
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -24,6 +29,17 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/setup/status", get(get_setup_status))
         .route("/api/setup/scan", post(post_setup_scan))
         .route("/api/setup/save", post(post_setup_save))
+        .route("/api/devices", get(get_devices))
+        .route("/api/devices/{id}/activate", post(post_activate_device))
+        .route("/api/devices/{id}", delete(delete_device))
+        .route("/api/devices/firetv/pin/display", post(post_firetv_pin_display))
+        .route("/api/devices/firetv/pin/verify", post(post_firetv_pin_verify))
+        .route("/api/devices/firetv/adb/connect", post(post_firetv_adb_connect))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DeviceQuery {
+    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,6 +74,70 @@ pub struct DiscoverResponse {
     pub device: Option<DiscoverDeviceDto>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct DevicesListResponse {
+    pub active_device_id: Option<String>,
+    pub devices: Vec<DeviceSummary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ActivateDeviceResponse {
+    pub ok: bool,
+    pub active_device_id: String,
+    pub device: DeviceSummary,
+    pub devices: Vec<DeviceSummary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeleteDeviceResponse {
+    pub ok: bool,
+    pub deleted_id: String,
+    pub active_device_id: Option<String>,
+    pub devices: Vec<DeviceSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FireTvPinDisplayRequest {
+    pub ip: String,
+    pub friendly_name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FireTvPinDisplayResponse {
+    pub ok: bool,
+    pub ip: String,
+    pub displayed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FireTvPinVerifyRequest {
+    pub ip: String,
+    pub pin: String,
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FireTvPinVerifyResponse {
+    pub ok: bool,
+    pub ip: String,
+    pub paired: bool,
+    pub client_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FireTvAdbConnectRequest {
+    pub ip: String,
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FireTvAdbConnectResponse {
+    pub ok: bool,
+    pub ip: String,
+    pub authorized: bool,
+    pub model: Option<String>,
+}
+
 pub fn render_qr_svg(content: &str) -> String {
     match QrCode::new(content.as_bytes()) {
         Ok(code) => code
@@ -81,32 +161,42 @@ async fn get_lan_info(State(state): State<Arc<AppState>>) -> Json<LanInfoRespons
     let url = format!("http://{lan_ip}:{port}");
     let qr_svg = render_qr_svg(&url);
 
-    let tv = state.tv.read().await;
-    let tv_ip = tv.ip.map(|ip| ip.to_string());
-    let tv_name = tv
-        .device_info
+    let active = state.active_device().await;
+    let tv_ip = active.as_ref().and_then(|d| d.ip.map(|ip| ip.to_string()));
+    let tv_name = active
         .as_ref()
-        .map(|d| d.friendly_device_name.clone())
+        .map(|d| {
+            d.friendly_name
+                .clone()
+                .or_else(|| d.device_info.as_ref().map(|i| i.friendly_device_name.clone()))
+                .unwrap_or_else(|| match d.kind {
+                    DeviceKind::RokuEcp => "Hisense Roku TV 40H4+".to_string(),
+                    DeviceKind::FireTv => "Fire TV Stick".to_string(),
+                })
+        })
         .or_else(|| Some("Hisense Roku TV 40H4+".to_string()));
-    let tv_location = tv
-        .room
-        .clone()
-        .or_else(|| {
-            tv.device_info
-                .as_ref()
-                .and_then(|d| d.network_name.clone())
+    let tv_location = active
+        .as_ref()
+        .and_then(|d| {
+            d.room.clone().or_else(|| {
+                d.device_info
+                    .as_ref()
+                    .and_then(|i| i.network_name.clone())
+            })
         })
         .or_else(|| Some("Cuarto de estar".to_string()));
-    let tv_serial = tv
-        .device_info
-        .as_ref()
-        .map(|d| d.serial_number.clone())
-        .or_else(|| tv.serial.clone());
-    let tv_mac = tv
-        .device_info
-        .as_ref()
-        .and_then(|d| d.mac_address.clone())
-        .or_else(|| tv.mac.map(|m| m.to_string()));
+    let tv_serial = active.as_ref().and_then(|d| {
+        d.device_info
+            .as_ref()
+            .map(|i| i.serial_number.clone())
+            .or_else(|| d.serial.clone())
+    });
+    let tv_mac = active.as_ref().and_then(|d| {
+        d.device_info
+            .as_ref()
+            .and_then(|i| i.mac_address.clone())
+            .or_else(|| d.mac.map(|m| m.to_string()))
+    });
 
     Json(LanInfoResponse {
         lan_ip: lan_ip.to_string(),
@@ -121,12 +211,268 @@ async fn get_lan_info(State(state): State<Arc<AppState>>) -> Json<LanInfoRespons
     })
 }
 
+async fn get_devices(State(state): State<Arc<AppState>>) -> Json<DevicesListResponse> {
+    let reg = state.registry.read().await;
+    Json(DevicesListResponse {
+        active_device_id: reg.active_device_id.clone(),
+        devices: reg.summaries(),
+    })
+}
+
+async fn post_activate_device(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<ActivateDeviceResponse>, AppError> {
+    let activated = state.activate_device(&id).await?;
+    let devices = state.registry.read().await.summaries();
+    let device_summary = activated.summary(true);
+
+    // Emit fresh state/audio/timer snapshots immediately so UI switches in <50ms
+    let sse_state = build_state_payload(&state).await;
+    let sse_audio = build_audio_payload(&state).await;
+    let sse_timer = build_timer_payload(&state).await;
+    state.emit_sse("state", sse_state);
+    state.emit_sse("audio", sse_audio);
+    state.emit_sse("timer", sse_timer);
+
+    Ok(Json(ActivateDeviceResponse {
+        ok: true,
+        active_device_id: activated.id,
+        device: device_summary,
+        devices,
+    }))
+}
+
+async fn delete_device(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<DeleteDeviceResponse>, AppError> {
+    // Cancel any per-device sleep timer before deleting
+    {
+        let mut timers = state.sleep_timers.lock().await;
+        if let Some(mut t) = timers.remove(&id) {
+            if let Some(tok) = t.cancel_token.take() {
+                tok.cancel();
+            }
+        }
+    }
+
+    let (active_device_id, devices) = {
+        let mut reg = state.registry.write().await;
+        if reg.remove(&id).is_none() {
+            return Err(DiagnosticIncident::device_not_found(format!(
+                "No existe ningún dispositivo registrado con id '{id}'."
+            ))
+            .into());
+        }
+        (reg.active_device_id.clone(), reg.summaries())
+    };
+
+    state.persist_registry().await?;
+
+    state.emit_sse(
+        "devices",
+        json!({
+            "active_device_id": active_device_id,
+            "devices": devices,
+        }),
+    );
+    let sse_state = build_state_payload(&state).await;
+    let sse_audio = build_audio_payload(&state).await;
+    let sse_timer = build_timer_payload(&state).await;
+    state.emit_sse("state", sse_state);
+    state.emit_sse("audio", sse_audio);
+    state.emit_sse("timer", sse_timer);
+    state.notify_user_activity();
+
+    Ok(Json(DeleteDeviceResponse {
+        ok: true,
+        deleted_id: id,
+        active_device_id,
+        devices,
+    }))
+}
+
+async fn post_firetv_pin_display(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<FireTvPinDisplayRequest>,
+) -> Result<Json<FireTvPinDisplayResponse>, AppError> {
+    let ip = PrivateIpv4::parse(req.ip.trim())?;
+    let friendly = req
+        .friendly_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Control TV Hub");
+
+    // Best-effort DIAL wake so :8080 Lightning service is active before requesting PIN
+    let _ = state.firetv.wake_dial(ip).await;
+    if let Err(err) = state.firetv.pin_display(ip, friendly).await {
+        state.record_and_emit_rca(err.incident().clone());
+        return Err(err);
+    }
+
+    Ok(Json(FireTvPinDisplayResponse {
+        ok: true,
+        ip: ip.to_string(),
+        displayed: true,
+    }))
+}
+
+async fn post_firetv_pin_verify(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<FireTvPinVerifyRequest>,
+) -> Result<Json<FireTvPinVerifyResponse>, AppError> {
+    let ip = PrivateIpv4::parse(req.ip.trim())?;
+    let pin = req.pin.trim();
+    if pin.len() != 4 || !pin.chars().all(|c| c.is_ascii_digit()) {
+        let inc = DiagnosticIncident::firetv_pin_invalid(format!(
+            "Formato de PIN inválido: '{pin}' (se esperan 4 dígitos)."
+        ));
+        state.record_and_emit_rca(inc.clone());
+        return Err(inc.into());
+    }
+
+    let token = match state.firetv.pin_verify(ip, pin).await {
+        Ok(tok) => tok,
+        Err(err) => {
+            state.record_and_emit_rca(err.incident().clone());
+            return Err(err);
+        }
+    };
+
+    // If a matching Fire TV device is already registered, persist its new client_token immediately
+    let updated_existing = {
+        let mut reg = state.registry.write().await;
+        let target = if let Some(ref dev_id) = req.device_id {
+            reg.get_mut(dev_id)
+        } else {
+            reg.devices
+                .iter_mut()
+                .find(|d| d.kind == DeviceKind::FireTv && d.ip == Some(ip))
+        };
+        if let Some(dev) = target {
+            let cfg = dev.firetv_config.get_or_insert_with(FireTvConfig::default);
+            cfg.client_token = Some(token.clone());
+            if cfg.adb_enabled {
+                cfg.protocol_mode = FireTvProtocolMode::Hybrid;
+            } else {
+                cfg.protocol_mode = FireTvProtocolMode::LightningPin;
+            }
+            dev.updated_at = Utc::now().to_rfc3339();
+            true
+        } else {
+            false
+        }
+    };
+
+    if updated_existing {
+        let _ = state.persist_registry().await;
+        let (active_id, summaries) = {
+            let reg = state.registry.read().await;
+            (reg.active_device_id.clone(), reg.summaries())
+        };
+        state.emit_sse(
+            "devices",
+            json!({
+                "active_device_id": active_id,
+                "devices": summaries,
+            }),
+        );
+        let sse_state = build_state_payload(&state).await;
+        state.emit_sse("state", sse_state);
+    }
+
+    Ok(Json(FireTvPinVerifyResponse {
+        ok: true,
+        ip: ip.to_string(),
+        paired: true,
+        client_token: token,
+    }))
+}
+
+async fn post_firetv_adb_connect(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<FireTvAdbConnectRequest>,
+) -> Result<Json<FireTvAdbConnectResponse>, AppError> {
+    let ip = PrivateIpv4::parse(req.ip.trim())?;
+    let keys = state.storage.load_or_create_adb_keys().await?;
+
+    if let Err(err) = state.firetv.adb_connect(ip, &keys).await {
+        state.record_and_emit_rca(err.incident().clone());
+        return Err(err);
+    }
+
+    let mut model: Option<String> = None;
+    let updated_existing = {
+        let mut reg = state.registry.write().await;
+        let target = if let Some(ref dev_id) = req.device_id {
+            reg.get_mut(dev_id)
+        } else {
+            reg.devices
+                .iter_mut()
+                .find(|d| d.kind == DeviceKind::FireTv && d.ip == Some(ip))
+        };
+        if let Some(dev) = target {
+            model = dev.model_name.clone();
+            let cfg = dev.firetv_config.get_or_insert_with(FireTvConfig::default);
+            cfg.adb_enabled = true;
+            cfg.adb_authorized = true;
+            cfg.protocol_mode = if cfg.has_client_token() {
+                FireTvProtocolMode::Hybrid
+            } else {
+                FireTvProtocolMode::AdbOnly
+            };
+            dev.updated_at = Utc::now().to_rfc3339();
+            true
+        } else {
+            false
+        }
+    };
+
+    if updated_existing {
+        let _ = state.persist_registry().await;
+        let (active_id, summaries) = {
+            let reg = state.registry.read().await;
+            (reg.active_device_id.clone(), reg.summaries())
+        };
+        state.emit_sse(
+            "devices",
+            json!({
+                "active_device_id": active_id,
+                "devices": summaries,
+            }),
+        );
+        let sse_state = build_state_payload(&state).await;
+        state.emit_sse("state", sse_state);
+    }
+
+    Ok(Json(FireTvAdbConnectResponse {
+        ok: true,
+        ip: ip.to_string(),
+        authorized: true,
+        model,
+    }))
+}
+
 async fn post_discover(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<DeviceQuery>,
 ) -> Result<Json<DiscoverResponse>, AppError> {
-    let (prev_ip, target_serial, target_mac) = {
-        let tv = state.tv.read().await;
-        (tv.ip, tv.serial.clone(), tv.mac)
+    let target_dev = {
+        let reg = state.registry.read().await;
+        reg.resolve(query.device_id.as_deref()).cloned()
+    };
+
+    if let Some(dev) = target_dev.as_ref() {
+        if dev.kind == DeviceKind::FireTv {
+            return discover_fire_tv(&state, dev).await;
+        }
+    }
+
+    let (target_id, prev_ip, target_serial, target_mac) = match target_dev {
+        Some(d) => (Some(d.id), d.ip, d.serial, d.mac),
+        None => (None, None, None, None),
     };
 
     // Level 1: Cached / configured IP validating serial number
@@ -140,8 +486,16 @@ async fn post_discover(
             if serial_matches {
                 let rtt = started.elapsed().as_millis() as u64;
                 return Ok(Json(
-                    finalize_discovery(&state, ip, info, DiscoveryMethod::CachedIp, rtt, prev_ip)
-                        .await,
+                    finalize_roku_discovery(
+                        &state,
+                        target_id.as_deref(),
+                        ip,
+                        info,
+                        DiscoveryMethod::CachedIp,
+                        rtt,
+                        prev_ip,
+                    )
+                    .await,
                 ));
             }
         }
@@ -158,8 +512,9 @@ async fn post_discover(
             pick_matching_device(&state, &candidates, target_serial.as_deref()).await
         {
             return Ok(Json(
-                finalize_discovery(
+                finalize_roku_discovery(
                     &state,
+                    target_id.as_deref(),
                     ip,
                     info,
                     DiscoveryMethod::SsdpMulticast,
@@ -187,8 +542,16 @@ async fn post_discover(
                     ));
                 }
                 return Ok(Json(
-                    finalize_discovery(&state, arp_ip, info, DiscoveryMethod::ArpTable, rtt, prev_ip)
-                        .await,
+                    finalize_roku_discovery(
+                        &state,
+                        target_id.as_deref(),
+                        arp_ip,
+                        info,
+                        DiscoveryMethod::ArpTable,
+                        rtt,
+                        prev_ip,
+                    )
+                    .await,
                 ));
             }
         }
@@ -211,8 +574,16 @@ async fn post_discover(
                     ));
                 }
                 return Ok(Json(
-                    finalize_discovery(&state, ip, info, DiscoveryMethod::SubnetScan, rtt, prev_ip)
-                        .await,
+                    finalize_roku_discovery(
+                        &state,
+                        target_id.as_deref(),
+                        ip,
+                        info,
+                        DiscoveryMethod::SubnetScan,
+                        rtt,
+                        prev_ip,
+                    )
+                    .await,
                 ));
             }
         }
@@ -233,6 +604,211 @@ async fn post_discover(
     );
     state.record_and_emit_rca(incident.clone());
     Err(incident.into())
+}
+
+async fn discover_fire_tv(
+    state: &AppState,
+    dev: &DeviceRuntimeState,
+) -> Result<Json<DiscoverResponse>, AppError> {
+    let prev_ip = dev.ip;
+    let token = dev
+        .firetv_config
+        .as_ref()
+        .and_then(|c| c.client_token.as_deref());
+
+    // Level 1: Cached IP
+    if let Some(ip) = prev_ip {
+        let started = Instant::now();
+        let reachable = if let Some(tok) = token {
+            state.firetv.get_status(ip, tok).await.is_ok()
+        } else {
+            state.firetv.probe_reachable(ip, 500).await
+        };
+        if reachable {
+            let rtt = started.elapsed().as_millis() as u64;
+            return Ok(Json(
+                finalize_firetv_discovery(
+                    state,
+                    &dev.id,
+                    ip,
+                    dev.friendly_name.clone(),
+                    dev.model_name.clone(),
+                    dev.serial.clone(),
+                    dev.mac.map(|m| m.to_string()),
+                    DiscoveryMethod::CachedIp,
+                    rtt,
+                    prev_ip,
+                )
+                .await,
+            ));
+        }
+    }
+
+    let local_lan = state.lan.detect_local_lan_ip().await;
+
+    // Level 2: SSDP DIAL
+    if let Ok(dials) = state.lan.ssdp_discover_dial(local_lan, 1500).await {
+        let matched = dials
+            .iter()
+            .find(|d| {
+                d.is_amazon_fire_tv()
+                    && dev
+                        .serial
+                        .as_deref()
+                        .is_none_or(|s| d.udn.as_deref() == Some(s))
+            })
+            .or_else(|| dials.iter().find(|d| d.is_amazon_fire_tv()));
+        if let Some(dial) = matched {
+            return Ok(Json(
+                finalize_firetv_discovery(
+                    state,
+                    &dev.id,
+                    dial.ip,
+                    dial.friendly_name.clone().or_else(|| dev.friendly_name.clone()),
+                    dial.model_name.clone().or_else(|| dev.model_name.clone()),
+                    dial.udn.clone().or_else(|| dev.serial.clone()),
+                    dial.wakeup_mac.clone().or_else(|| dev.mac.map(|m| m.to_string())),
+                    DiscoveryMethod::SsdpDial,
+                    10,
+                    prev_ip,
+                )
+                .await,
+            ));
+        }
+    }
+
+    // Level 3: ARP table by known MAC
+    if let Some(mac) = dev.mac {
+        if let Ok(Some(arp_ip)) = state.lan.arp_lookup_by_mac(&mac).await {
+            let started = Instant::now();
+            if state.firetv.probe_reachable(arp_ip, 500).await {
+                let rtt = started.elapsed().as_millis() as u64;
+                return Ok(Json(
+                    finalize_firetv_discovery(
+                        state,
+                        &dev.id,
+                        arp_ip,
+                        dev.friendly_name.clone(),
+                        dev.model_name.clone(),
+                        dev.serial.clone(),
+                        Some(mac.to_string()),
+                        DiscoveryMethod::ArpTable,
+                        rtt,
+                        prev_ip,
+                    )
+                    .await,
+                ));
+            }
+        }
+    }
+
+    // Level 4: /24 subnet scan on :8009 / :8080 / :5555
+    let scan_base = local_lan
+        .and_then(|ip| PrivateIpv4::new(ip).ok())
+        .or(prev_ip);
+    if let Some(base_ip) = scan_base {
+        if let Ok(hits) = state
+            .lan
+            .scan_subnet_ports(base_ip, &[8009, 8080, 5555], 350)
+            .await
+        {
+            if let Some(&(ip, _port)) = hits.first() {
+                return Ok(Json(
+                    finalize_firetv_discovery(
+                        state,
+                        &dev.id,
+                        ip,
+                        dev.friendly_name.clone(),
+                        dev.model_name.clone(),
+                        dev.serial.clone(),
+                        dev.mac.map(|m| m.to_string()),
+                        DiscoveryMethod::SubnetScan,
+                        20,
+                        prev_ip,
+                    )
+                    .await,
+                ));
+            }
+        }
+    }
+
+    let incident = DiagnosticIncident::firetv_request_failed(
+        "discover",
+        "No se pudo localizar el Fire TV Stick en la LAN (:8009 / :8080 / :5555). Verifica alimentación AC de pared.",
+    )
+    .with_device_room(dev.room.clone());
+    state.record_and_emit_rca(incident.clone());
+    Err(incident.into())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_firetv_discovery(
+    state: &AppState,
+    device_id: &str,
+    ip: PrivateIpv4,
+    friendly_name: Option<String>,
+    model_name: Option<String>,
+    serial: Option<String>,
+    mac: Option<String>,
+    method: DiscoveryMethod,
+    rtt_ms: u64,
+    prev_ip: Option<PrivateIpv4>,
+) -> DiscoverResponse {
+    state.diagnostics.set_last_rtt_ms(rtt_ms);
+    if let Some(old_ip) = prev_ip {
+        if old_ip != ip {
+            state.record_and_emit_rca(DiagnosticIncident::dhcp_ip_drift_healed(
+                &old_ip.to_string(),
+                &ip.to_string(),
+                serial.as_deref().unwrap_or(device_id),
+            ));
+        }
+    }
+
+    {
+        let mut reg = state.registry.write().await;
+        if let Some(dev) = reg.get_mut(device_id) {
+            dev.ip = Some(ip);
+            if let Some(ref m) = mac {
+                if let Ok(parsed) = MacAddress::parse(m) {
+                    dev.mac = Some(parsed);
+                }
+            }
+            if serial.is_some() {
+                dev.serial = serial.clone();
+            }
+            if friendly_name.is_some() {
+                dev.friendly_name = friendly_name.clone();
+            }
+            if model_name.is_some() {
+                dev.model_name = model_name.clone();
+            }
+            dev.discovery_method = method;
+            dev.online = true;
+            dev.power_mode = PowerMode::PowerOn;
+            dev.last_rtt_ms = Some(rtt_ms);
+            dev.last_seen_at = Some(Utc::now().to_rfc3339());
+            dev.updated_at = Utc::now().to_rfc3339();
+        }
+    }
+
+    let _ = state.persist_registry().await;
+    state.notify_user_activity();
+
+    DiscoverResponse {
+        found: true,
+        ip: Some(ip.to_string()),
+        method,
+        rtt_ms: Some(rtt_ms),
+        device: Some(DiscoverDeviceDto {
+            name: friendly_name.unwrap_or_else(|| "Fire TV Stick".to_string()),
+            model: model_name.unwrap_or_else(|| "Fire TV".to_string()),
+            serial: serial.unwrap_or_default(),
+            mac,
+            power_mode: "PowerOn".to_string(),
+            ecp_mode: "firetv_lightning".to_string(),
+        }),
+    }
 }
 
 async fn pick_matching_device(
@@ -260,8 +836,9 @@ async fn pick_matching_device(
     fallback
 }
 
-async fn finalize_discovery(
+async fn finalize_roku_discovery(
     state: &AppState,
+    target_id: Option<&str>,
     ip: PrivateIpv4,
     info: DeviceInfo,
     method: DiscoveryMethod,
@@ -292,33 +869,56 @@ async fn finalize_discovery(
         .as_deref()
         .and_then(|m| MacAddress::parse(m).ok());
 
-    let existing_room = {
-        let mut tv = state.tv.write().await;
-        tv.ip = Some(ip);
-        if let Some(m) = parsed_mac {
-            tv.mac = Some(m);
+    {
+        let mut reg = state.registry.write().await;
+        if let Some(dev) = reg.resolve_mut(target_id) {
+            dev.ip = Some(ip);
+            if let Some(m) = parsed_mac {
+                dev.mac = Some(m);
+            }
+            if !info.serial_number.is_empty() {
+                dev.serial = Some(info.serial_number.clone());
+            }
+            dev.friendly_name = Some(info.friendly_device_name.clone());
+            dev.model_name = Some(info.model_name.clone());
+            dev.power_mode = info.power_mode.clone();
+            dev.device_info = Some(info.clone());
+            dev.discovery_method = method;
+            dev.online = true;
+            dev.last_rtt_ms = Some(rtt_ms);
+            dev.last_seen_at = Some(Utc::now().to_rfc3339());
+            dev.updated_at = Utc::now().to_rfc3339();
+        } else {
+            let new_id = slugify_device_id(DeviceKind::RokuEcp, None, "principal");
+            reg.upsert(DeviceRuntimeState {
+                id: new_id,
+                kind: DeviceKind::RokuEcp,
+                ip: Some(ip),
+                mac: parsed_mac,
+                serial: Some(info.serial_number.clone()),
+                friendly_name: Some(info.friendly_device_name.clone()),
+                model_name: Some(info.model_name.clone()),
+                room: None,
+                configured: false,
+                firetv_config: None,
+                favorites: Vec::new(),
+                hidden_apps: Vec::new(),
+                device_info: Some(info.clone()),
+                firetv_status: None,
+                firetv_adb_state: None,
+                active_app: None,
+                audio: None,
+                power_mode: info.power_mode.clone(),
+                discovery_method: method,
+                online: true,
+                last_rtt_ms: Some(rtt_ms),
+                last_seen_at: Some(Utc::now().to_rfc3339()),
+                updated_at: Utc::now().to_rfc3339(),
+            });
         }
-        if !info.serial_number.is_empty() {
-            tv.serial = Some(info.serial_number.clone());
-        }
-        tv.device_info = Some(info.clone());
-        tv.discovery_method = method;
-        tv.online = true;
-        tv.last_seen_at = Some(Utc::now().to_rfc3339());
-        tv.room.clone()
-    };
+    }
 
-    let persisted = PersistedDevice {
-        ip: ip.to_string(),
-        mac: info.mac_address.clone(),
-        serial: Some(info.serial_number.clone()),
-        friendly_name: Some(info.friendly_device_name.clone()),
-        model_name: Some(info.model_name.clone()),
-        room: existing_room,
-        last_discovery_method: method,
-        updated_at: Utc::now().to_rfc3339(),
-    };
-    let _ = state.storage.save_device(&persisted).await;
+    let _ = state.persist_registry().await;
     state.notify_user_activity();
 
     let power_mode_str = format_power_mode(&info.power_mode);
@@ -343,6 +943,8 @@ async fn finalize_discovery(
 #[derive(Debug, Serialize)]
 pub struct SetupStatusResponse {
     pub configured: bool,
+    pub active_device_id: Option<String>,
+    pub device_kind: Option<DeviceKind>,
     pub ip: Option<String>,
     pub mac: Option<String>,
     pub serial: Option<String>,
@@ -358,15 +960,19 @@ pub struct SetupScanRequest {
 
 #[derive(Debug, Serialize)]
 pub struct SetupScannedDevice {
+    pub kind: DeviceKind,
     pub ip: String,
     pub friendly_name: String,
     pub model_name: String,
     pub serial: String,
     pub mac: Option<String>,
     pub power_mode: String,
-    pub ecp_mode: String,
+    pub ecp_mode: Option<String>,
     pub ecp_permissive: bool,
     pub supports_wowlan: bool,
+    pub requires_pin: bool,
+    pub adb_port_open: bool,
+    pub already_configured_id: Option<String>,
     pub rtt_ms: u64,
 }
 
@@ -375,43 +981,67 @@ pub struct SetupScanResponse {
     pub devices: Vec<SetupScannedDevice>,
 }
 
+fn default_device_kind() -> DeviceKind {
+    DeviceKind::RokuEcp
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SetupSaveRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default = "default_device_kind")]
+    pub kind: DeviceKind,
     pub ip: String,
     pub mac: Option<String>,
     pub serial: Option<String>,
     pub friendly_name: Option<String>,
     pub model_name: Option<String>,
     pub room: String,
+    #[serde(default)]
+    pub firetv_config: Option<FireTvConfig>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SetupSaveResponse {
     pub ok: bool,
     pub status: SetupStatusResponse,
+    pub device: DeviceSummary,
+    pub active_device_id: String,
+    pub devices: Vec<DeviceSummary>,
 }
 
 async fn build_setup_status(state: &AppState) -> SetupStatusResponse {
-    let tv = state.tv.read().await;
+    let reg = state.registry.read().await;
+    let configured = reg.devices.iter().any(|d| d.configured);
+    let active = reg.active();
     SetupStatusResponse {
-        configured: tv.configured,
-        ip: tv.ip.map(|ip| ip.to_string()),
-        mac: tv
-            .device_info
-            .as_ref()
-            .and_then(|d| d.mac_address.clone())
-            .or_else(|| tv.mac.map(|m| m.to_string())),
-        serial: tv
-            .device_info
-            .as_ref()
-            .map(|d| d.serial_number.clone())
-            .or_else(|| tv.serial.clone()),
-        room: tv.room.clone(),
-        friendly_name: tv
-            .device_info
-            .as_ref()
-            .map(|d| d.friendly_device_name.clone()),
-        model_name: tv.device_info.as_ref().map(|d| d.model_name.clone()),
+        configured,
+        active_device_id: reg.active_device_id.clone(),
+        device_kind: active.map(|d| d.kind),
+        ip: active.and_then(|d| d.ip.map(|ip| ip.to_string())),
+        mac: active.and_then(|d| {
+            d.device_info
+                .as_ref()
+                .and_then(|i| i.mac_address.clone())
+                .or_else(|| d.mac.map(|m| m.to_string()))
+        }),
+        serial: active.and_then(|d| {
+            d.device_info
+                .as_ref()
+                .map(|i| i.serial_number.clone())
+                .or_else(|| d.serial.clone())
+        }),
+        room: active.and_then(|d| d.room.clone()),
+        friendly_name: active.and_then(|d| {
+            d.friendly_name
+                .clone()
+                .or_else(|| d.device_info.as_ref().map(|i| i.friendly_device_name.clone()))
+        }),
+        model_name: active.and_then(|d| {
+            d.model_name
+                .clone()
+                .or_else(|| d.device_info.as_ref().map(|i| i.model_name.clone()))
+        }),
     }
 }
 
@@ -428,59 +1058,217 @@ async fn post_setup_scan(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let mut candidate_ips: Vec<PrivateIpv4> = Vec::new();
-    let mut push_unique = |ip: PrivateIpv4| {
-        if !candidate_ips.contains(&ip) {
-            candidate_ips.push(ip);
+    let existing_devices = state.registry.read().await.devices.clone();
+    let find_existing_id = |kind: DeviceKind, ip: PrivateIpv4, serial: &str| -> Option<String> {
+        existing_devices
+            .iter()
+            .find(|d| {
+                d.configured
+                    && d.kind == kind
+                    && (d.ip == Some(ip)
+                        || (!serial.is_empty()
+                            && d.serial
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(serial))))
+            })
+            .map(|d| d.id.clone())
+    };
+
+    let mut roku_candidates: Vec<PrivateIpv4> = Vec::new();
+    let mut push_roku = |ip: PrivateIpv4| {
+        if !roku_candidates.contains(&ip) {
+            roku_candidates.push(ip);
         }
     };
 
+    let mut dial_descs = Vec::new();
+    let mut firetv_port_hits: Vec<(PrivateIpv4, u16)> = Vec::new();
+
     if let Some(raw_ip) = manual_ip {
         let parsed = PrivateIpv4::parse(&raw_ip)?;
-        push_unique(parsed);
-    } else {
-        if let Some(ip) = state.tv.read().await.ip {
-            push_unique(ip);
+        push_roku(parsed);
+        // Probe Fire TV ports directly on manual IP
+        if state.firetv.probe_reachable(parsed, 500).await {
+            firetv_port_hits.push((parsed, 8080));
         }
-        let local_lan = state.lan.detect_local_lan_ip().await;
-        if let Ok(ssdp_ips) = state.lan.ssdp_discover(local_lan, 1400).await {
-            for ip in ssdp_ips {
-                push_unique(ip);
+    } else {
+        for dev in &existing_devices {
+            if let Some(ip) = dev.ip {
+                if dev.kind == DeviceKind::RokuEcp {
+                    push_roku(ip);
+                } else {
+                    firetv_port_hits.push((ip, 8080));
+                }
             }
         }
+
+        let local_lan = state.lan.detect_local_lan_ip().await;
+
+        // Parallel SSDP ECP + SSDP DIAL
+        let (ecp_res, dial_res) = tokio::join!(
+            state.lan.ssdp_discover(local_lan, 1400),
+            state.lan.ssdp_discover_dial(local_lan, 1400),
+        );
+
+        if let Ok(ssdp_ips) = ecp_res {
+            for ip in ssdp_ips {
+                push_roku(ip);
+            }
+        }
+        if let Ok(descs) = dial_res {
+            dial_descs = descs;
+        }
+
         if let Some(mac) = state.current_mac().await {
             if let Ok(Some(arp_ip)) = state.lan.arp_lookup_by_mac(&mac).await {
-                push_unique(arp_ip);
+                push_roku(arp_ip);
             }
         }
+
         if let Some(base_ip) = local_lan.and_then(|ip| PrivateIpv4::new(ip).ok()) {
-            if let Ok(scan_ips) = state.lan.scan_subnet_ecp(base_ip, 350).await {
+            let (ecp_scan, ftv_scan) = tokio::join!(
+                state.lan.scan_subnet_ecp(base_ip, 350),
+                state
+                    .lan
+                    .scan_subnet_ports(base_ip, &[8009, 8080, 5555], 350),
+            );
+            if let Ok(scan_ips) = ecp_scan {
                 for ip in scan_ips {
-                    push_unique(ip);
+                    push_roku(ip);
                 }
+            }
+            if let Ok(hits) = ftv_scan {
+                firetv_port_hits.extend(hits);
             }
         }
     }
 
     let mut devices = Vec::new();
-    for ip in candidate_ips {
+    let mut roku_ips = HashSet::new();
+
+    // 1. Probe Roku ECP candidates
+    for ip in roku_candidates {
         let started = Instant::now();
         if let Ok(info) = state.ecp.get_device_info(ip).await {
             let rtt_ms = started.elapsed().as_millis() as u64;
             let ecp_permissive = info.ecp_setting_mode.is_permissive();
+            let already_configured_id =
+                find_existing_id(DeviceKind::RokuEcp, ip, &info.serial_number);
+            roku_ips.insert(ip);
             devices.push(SetupScannedDevice {
+                kind: DeviceKind::RokuEcp,
                 ip: ip.to_string(),
                 friendly_name: info.friendly_device_name,
                 model_name: info.model_name,
                 serial: info.serial_number,
                 mac: info.mac_address,
                 power_mode: format_power_mode(&info.power_mode),
-                ecp_mode: format_ecp_mode(&info.ecp_setting_mode),
+                ecp_mode: Some(format_ecp_mode(&info.ecp_setting_mode)),
                 ecp_permissive,
                 supports_wowlan: info.supports_wake_on_wlan,
+                requires_pin: false,
+                adb_port_open: false,
+                already_configured_id,
                 rtt_ms,
             });
         }
+    }
+
+    // 2. Collect Fire TV candidates (SSDP DIAL + port hits excluding confirmed Roku TVs & non-Amazon DIAL hosts)
+    let mut seen_firetv_ips = HashSet::new();
+    let mut non_amazon_dial_ips = HashSet::new();
+    let adb_open_ips: HashSet<PrivateIpv4> = firetv_port_hits
+        .iter()
+        .filter(|(_, port)| *port == 5555)
+        .map(|(ip, _)| *ip)
+        .collect();
+
+    for desc in dial_descs {
+        if roku_ips.contains(&desc.ip) {
+            continue;
+        }
+        if !desc.is_amazon_fire_tv() {
+            non_amazon_dial_ips.insert(desc.ip);
+            continue;
+        }
+        if !seen_firetv_ips.insert(desc.ip) {
+            continue;
+        }
+        let serial = desc.udn.clone().unwrap_or_default();
+        let already_configured_id = find_existing_id(DeviceKind::FireTv, desc.ip, &serial);
+        let requires_pin = existing_devices
+            .iter()
+            .find(|d| Some(&d.id) == already_configured_id.as_ref())
+            .and_then(|d| d.firetv_config.as_ref())
+            .map(|c| !c.has_client_token())
+            .unwrap_or(true);
+        devices.push(SetupScannedDevice {
+            kind: DeviceKind::FireTv,
+            ip: desc.ip.to_string(),
+            friendly_name: desc
+                .friendly_name
+                .unwrap_or_else(|| "Amazon Fire TV Stick".to_string()),
+            model_name: desc.model_name.unwrap_or_else(|| "Fire TV".to_string()),
+            serial,
+            mac: desc.wakeup_mac,
+            power_mode: "Ready".to_string(),
+            ecp_mode: None,
+            ecp_permissive: false,
+            supports_wowlan: false,
+            requires_pin,
+            adb_port_open: adb_open_ips.contains(&desc.ip),
+            already_configured_id,
+            rtt_ms: 15,
+        });
+    }
+
+    for (ip, port) in firetv_port_hits {
+        if roku_ips.contains(&ip) || non_amazon_dial_ips.contains(&ip) {
+            continue;
+        }
+        let already_configured_id = find_existing_id(DeviceKind::FireTv, ip, "");
+        // Port 8009 alone is shared by Chromecast / LG webOS / Android TV boxes;
+        // only trust port-scan fallback if :8080 or :5555 is open or already configured.
+        if port == 8009 && already_configured_id.is_none() && !adb_open_ips.contains(&ip) {
+            continue;
+        }
+        if !seen_firetv_ips.insert(ip) {
+            continue;
+        }
+        let started = Instant::now();
+        if !state.firetv.probe_reachable(ip, 450).await {
+            continue;
+        }
+        let rtt_ms = started.elapsed().as_millis() as u64;
+        let existing_dev = existing_devices
+            .iter()
+            .find(|d| Some(&d.id) == already_configured_id.as_ref());
+        let requires_pin = existing_dev
+            .and_then(|d| d.firetv_config.as_ref())
+            .map(|c| !c.has_client_token())
+            .unwrap_or(true);
+        devices.push(SetupScannedDevice {
+            kind: DeviceKind::FireTv,
+            ip: ip.to_string(),
+            friendly_name: existing_dev
+                .and_then(|d| d.friendly_name.clone())
+                .unwrap_or_else(|| "Amazon Fire TV Stick".to_string()),
+            model_name: existing_dev
+                .and_then(|d| d.model_name.clone())
+                .unwrap_or_else(|| "Fire TV".to_string()),
+            serial: existing_dev
+                .and_then(|d| d.serial.clone())
+                .unwrap_or_default(),
+            mac: existing_dev.and_then(|d| d.mac.map(|m| m.to_string())),
+            power_mode: "Ready".to_string(),
+            ecp_mode: None,
+            ecp_permissive: false,
+            supports_wowlan: false,
+            requires_pin,
+            adb_port_open: adb_open_ips.contains(&ip),
+            already_configured_id,
+            rtt_ms,
+        });
     }
 
     Ok(Json(SetupScanResponse { devices }))
@@ -510,95 +1298,259 @@ async fn post_setup_save(
         None => None,
     };
 
-    // Optional live probe so device_info & online status are fresh when reachable
-    let live_info = state.ecp.get_device_info(ip).await.ok();
+    // Optional live probe
+    let live_roku = if req.kind == DeviceKind::RokuEcp {
+        state.ecp.get_device_info(ip).await.ok()
+    } else {
+        None
+    };
 
-    let final_mac_str = parsed_mac
-        .map(|m| m.to_string())
-        .or_else(|| live_info.as_ref().and_then(|d| d.mac_address.clone()));
+    let mut live_ftv_status = None;
+    if req.kind == DeviceKind::FireTv {
+        if let Some(tok) = req
+            .firetv_config
+            .as_ref()
+            .and_then(|c| c.client_token.as_deref())
+            .filter(|t| !t.trim().is_empty())
+        {
+            if let Ok(st) = state.firetv.get_status(ip, tok).await {
+                if st.is_vega_os() {
+                    let inc = DiagnosticIncident::firetv_vega_os_unsupported(format!(
+                        "osVersion={:?}, platformType={:?}",
+                        st.os_version, st.platform_type
+                    ))
+                    .with_device_room(Some(room.clone()));
+                    state.record_and_emit_rca(inc.clone());
+                    return Err(inc.into());
+                }
+                live_ftv_status = Some(st);
+            }
+        }
+    }
+
+    let final_mac = parsed_mac.or_else(|| {
+        live_roku
+            .as_ref()
+            .and_then(|d| d.mac_address.as_deref())
+            .and_then(|s| MacAddress::parse(s).ok())
+    });
     let final_serial = req
         .serial
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| live_info.as_ref().map(|d| d.serial_number.clone()));
+        .or_else(|| live_roku.as_ref().map(|d| d.serial_number.clone()));
     let final_friendly = req
         .friendly_name
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| live_info.as_ref().map(|d| d.friendly_device_name.clone()));
+        .or_else(|| live_roku.as_ref().map(|d| d.friendly_device_name.clone()))
+        .or_else(|| match req.kind {
+            DeviceKind::RokuEcp => Some("Roku TV".to_string()),
+            DeviceKind::FireTv => Some("Fire TV Stick".to_string()),
+        });
     let final_model = req
         .model_name
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| live_info.as_ref().map(|d| d.model_name.clone()));
+        .or_else(|| live_roku.as_ref().map(|d| d.model_name.clone()));
 
-    {
-        let mut tv = state.tv.write().await;
-        tv.ip = Some(ip);
-        if let Some(m) = parsed_mac.or_else(|| {
-            live_info
+    let (saved_summary, active_device_id, summaries) = {
+        let mut reg = state.registry.write().await;
+
+        // If we are saving our first configured Roku TV and an unconfigured "roku-env" placeholder exists, replace it cleanly
+        let requested_id = req
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|id| {
+                reg.get(id)
+                    .map(|existing| existing.kind == req.kind)
+                    .unwrap_or(true)
+            })
+            .map(str::to_string);
+
+        let existing_match_id = if let Some(ref id) = requested_id {
+            if reg.get(id).is_some() {
+                Some(id.clone())
+            } else {
+                None
+            }
+        } else if req.kind == DeviceKind::RokuEcp
+            && reg.devices.len() == 1
+            && !reg.devices[0].configured
+            && reg.devices[0].id == "roku-env"
+        {
+            reg.devices.clear();
+            reg.active_device_id = None;
+            None
+        } else {
+            reg.devices
+                .iter()
+                .find(|d| d.kind == req.kind && d.ip == Some(ip))
+                .map(|d| d.id.clone())
+        };
+
+        let existing_prev = existing_match_id
+            .as_deref()
+            .and_then(|id| reg.get(id).cloned());
+
+        let final_id = if let Some(id) = existing_match_id.or(requested_id) {
+            id
+        } else {
+            let base = slugify_device_id(req.kind, Some(&room), "tv");
+            if reg.get(&base).is_none() {
+                base
+            } else {
+                let mut idx = 2u32;
+                loop {
+                    let cand = format!("{base}-{idx}");
+                    if reg.get(&cand).is_none() {
+                        break cand;
+                    }
+                    idx += 1;
+                }
+            }
+        };
+
+        let merged_firetv_cfg = if req.kind == DeviceKind::FireTv {
+            let mut cfg = req
+                .firetv_config
+                .clone()
+                .unwrap_or_else(|| {
+                    existing_prev
+                        .as_ref()
+                        .and_then(|p| p.firetv_config.clone())
+                        .unwrap_or_default()
+                });
+            // Preserve existing client_token if caller didn't resend it
+            if !cfg.has_client_token() {
+                if let Some(prev_tok) = existing_prev
+                    .as_ref()
+                    .and_then(|p| p.firetv_config.as_ref())
+                    .and_then(|c| c.client_token.clone())
+                {
+                    cfg.client_token = Some(prev_tok);
+                }
+            }
+            if cfg.adb_enabled && cfg.has_client_token() {
+                cfg.protocol_mode = FireTvProtocolMode::Hybrid;
+            } else if cfg.adb_enabled && !cfg.has_client_token() {
+                cfg.protocol_mode = FireTvProtocolMode::AdbOnly;
+            } else {
+                cfg.protocol_mode = FireTvProtocolMode::LightningPin;
+            }
+            Some(cfg)
+        } else {
+            None
+        };
+
+        let online = live_roku.is_some() || live_ftv_status.is_some();
+        let power_mode = live_roku
+            .as_ref()
+            .map(|d| d.power_mode.clone())
+            .unwrap_or_else(|| {
+                if live_ftv_status.is_some() {
+                    PowerMode::PowerOn
+                } else {
+                    PowerMode::Unknown("unknown".to_string())
+                }
+            });
+
+        let entry = DeviceRuntimeState {
+            id: final_id.clone(),
+            kind: req.kind,
+            ip: Some(ip),
+            mac: final_mac.or_else(|| existing_prev.as_ref().and_then(|p| p.mac)),
+            serial: final_serial.or_else(|| existing_prev.as_ref().and_then(|p| p.serial.clone())),
+            friendly_name: final_friendly,
+            model_name: final_model,
+            room: Some(room),
+            configured: true,
+            firetv_config: merged_firetv_cfg,
+            favorites: existing_prev
                 .as_ref()
-                .and_then(|d| d.mac_address.as_deref())
-                .and_then(|s| MacAddress::parse(s).ok())
-        }) {
-            tv.mac = Some(m);
-        }
-        if let Some(ref s) = final_serial {
-            tv.serial = Some(s.clone());
-        }
-        tv.room = Some(room.clone());
-        tv.configured = true;
-        if let Some(info) = live_info.clone() {
-            tv.device_info = Some(info);
-            tv.online = true;
-            tv.last_seen_at = Some(Utc::now().to_rfc3339());
-        }
-        tv.discovery_method = DiscoveryMethod::ManualSetup;
-    }
+                .map(|p| p.favorites.clone())
+                .unwrap_or_default(),
+            hidden_apps: existing_prev
+                .as_ref()
+                .map(|p| p.hidden_apps.clone())
+                .unwrap_or_default(),
+            device_info: live_roku,
+            firetv_status: live_ftv_status,
+            firetv_adb_state: existing_prev
+                .as_ref()
+                .and_then(|p| p.firetv_adb_state.clone()),
+            active_app: existing_prev.as_ref().and_then(|p| p.active_app.clone()),
+            audio: existing_prev.as_ref().and_then(|p| p.audio.clone()),
+            power_mode,
+            discovery_method: DiscoveryMethod::ManualSetup,
+            online,
+            last_rtt_ms: existing_prev.as_ref().and_then(|p| p.last_rtt_ms),
+            last_seen_at: if online {
+                Some(Utc::now().to_rfc3339())
+            } else {
+                existing_prev.as_ref().and_then(|p| p.last_seen_at.clone())
+            },
+            updated_at: Utc::now().to_rfc3339(),
+        };
 
-    let persisted = PersistedDevice {
-        ip: ip.to_string(),
-        mac: final_mac_str,
-        serial: final_serial,
-        friendly_name: final_friendly,
-        model_name: final_model,
-        room: Some(room),
-        last_discovery_method: DiscoveryMethod::ManualSetup,
-        updated_at: Utc::now().to_rfc3339(),
+        reg.upsert(entry);
+        let active_dev = reg.set_active(&final_id)?.clone();
+        let summaries = reg.summaries();
+        (active_dev.summary(true), active_dev.id, summaries)
     };
-    state.storage.save_device(&persisted).await?;
 
+    state.persist_registry().await?;
+
+    state.emit_sse(
+        "devices",
+        json!({
+            "active_device_id": active_device_id,
+            "devices": summaries,
+        }),
+    );
     let sse_state = build_state_payload(&state).await;
+    let sse_audio = build_audio_payload(&state).await;
+    let sse_timer = build_timer_payload(&state).await;
     state.emit_sse("state", sse_state);
+    state.emit_sse("audio", sse_audio);
+    state.emit_sse("timer", sse_timer);
     state.notify_user_activity();
 
     let status = build_setup_status(&state).await;
-    Ok(Json(SetupSaveResponse { ok: true, status }))
+    Ok(Json(SetupSaveResponse {
+        ok: true,
+        status,
+        device: saved_summary,
+        active_device_id,
+        devices: summaries,
+    }))
 }
 
-pub fn format_power_mode(mode: &crate::shared::domain::tv_identity::PowerMode) -> String {
+pub fn format_power_mode(mode: &PowerMode) -> String {
     match mode {
-        crate::shared::domain::tv_identity::PowerMode::PowerOn => "PowerOn".to_string(),
-        crate::shared::domain::tv_identity::PowerMode::DisplayOff => "DisplayOff".to_string(),
-        crate::shared::domain::tv_identity::PowerMode::Ready => "Ready".to_string(),
-        crate::shared::domain::tv_identity::PowerMode::Headless => "Headless".to_string(),
-        crate::shared::domain::tv_identity::PowerMode::Unknown(s) => s.clone(),
+        PowerMode::PowerOn => "PowerOn".to_string(),
+        PowerMode::DisplayOff => "DisplayOff".to_string(),
+        PowerMode::Ready => "Ready".to_string(),
+        PowerMode::Headless => "Headless".to_string(),
+        PowerMode::Unknown(s) => s.clone(),
     }
 }
 
-pub fn format_ecp_mode(mode: &crate::shared::domain::tv_identity::EcpSettingMode) -> String {
+pub fn format_ecp_mode(mode: &EcpSettingMode) -> String {
     match mode {
-        crate::shared::domain::tv_identity::EcpSettingMode::Permissive => "permissive".to_string(),
-        crate::shared::domain::tv_identity::EcpSettingMode::Limited => "limited".to_string(),
-        crate::shared::domain::tv_identity::EcpSettingMode::Enabled => "enabled".to_string(),
-        crate::shared::domain::tv_identity::EcpSettingMode::Disabled => "disabled".to_string(),
-        crate::shared::domain::tv_identity::EcpSettingMode::Unknown(s) => s.clone(),
+        EcpSettingMode::Permissive => "permissive".to_string(),
+        EcpSettingMode::Limited => "limited".to_string(),
+        EcpSettingMode::Enabled => "enabled".to_string(),
+        EcpSettingMode::Disabled => "disabled".to_string(),
+        EcpSettingMode::Unknown(s) => s.clone(),
     }
 }
 

@@ -5,10 +5,12 @@ import { openModal } from '../../shared/dialog.js';
  * Apps, HDMI Inputs, Contextual ATSC Channels & Deep-Link slice.
  */
 export function initAppsChannelsFeature({ transport, store, onRcaError, switchTab }) {
+  const inputsCard = document.getElementById('inputs-card');
   const inputsGrid = document.getElementById('inputs-grid');
   const atscCard = document.getElementById('atsc-card');
   const atscStrip = document.getElementById('atsc-strip');
   const atscActiveBadge = document.getElementById('atsc-active-badge');
+  const tabAppsLabel = document.getElementById('tab-apps-label');
   const appsGrid = document.getElementById('apps-grid');
   const appsCount = document.getElementById('apps-count');
   const searchInput = document.getElementById('apps-search-input');
@@ -31,13 +33,27 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
   let showHiddenMode = false;
   let channelsLoaded = false;
 
+  const getCapabilities = () => store.getState().tv.capabilities || {};
+
+  const syncCapabilities = () => {
+    const caps = getCapabilities();
+    const supportsInputs = caps.supports_hdmi_inputs !== false;
+    const supportsAtsc = caps.supports_atsc_channels !== false;
+
+    if (inputsCard) inputsCard.hidden = !supportsInputs;
+    if (tabAppsLabel) tabAppsLabel.textContent = supportsInputs ? 'Apps y HDMI' : 'Apps';
+    if (!supportsAtsc && atscCard) atscCard.hidden = true;
+  };
+
   const isDtvActive = () => {
+    if (getCapabilities().supports_atsc_channels === false) return false;
     const active = store.getState().tv.active_app;
     return Boolean(active?.is_dtv || active?.id === 'tvinput.dtv');
   };
 
   const renderInputs = () => {
-    if (!inputsGrid) return;
+    syncCapabilities();
+    if (!inputsGrid || getCapabilities().supports_hdmi_inputs === false) return;
     const { inputs, loaded } = store.getState().catalog;
     const activeId = store.getState().tv.active_app?.id;
 
@@ -84,6 +100,10 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
 
   const renderChannels = () => {
     if (!atscCard || !atscStrip) return;
+    if (getCapabilities().supports_atsc_channels === false) {
+      atscCard.hidden = true;
+      return;
+    }
     const { channels } = store.getState().catalog;
     const activeDtv = isDtvActive();
 
@@ -191,7 +211,10 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
       uninstallTitle.textContent = `🗑 Eliminar "${guide.appName}" en TV`;
     }
     if (uninstallSteps) {
-      uninstallSteps.textContent = `1. Muévete hasta "${guide.appName}" · 2. Toca [✱ Opciones] · 3. Elige "Eliminar app" y OK`;
+      const caps = getCapabilities();
+      const optLabel = caps.supports_picture_info_macros !== false ? '✱ Opciones' : '☰ Menú';
+      if (btnUninstallInfo) btnUninstallInfo.textContent = optLabel;
+      uninstallSteps.textContent = `1. Muévete hasta "${guide.appName}" · 2. Toca [${optLabel}] · 3. Elige "Eliminar app" y OK`;
     }
   };
 
@@ -269,6 +292,17 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
       img.alt = app.name;
       img.loading = 'lazy';
       img.decoding = 'async';
+      img.addEventListener('error', () => {
+        const fb = document.createElement('div');
+        fb.className = 'app-card__fallback';
+        fb.setAttribute('aria-hidden', 'true');
+        const words = String(app.name || 'TV').trim().split(/\s+/);
+        fb.textContent =
+          words.length >= 2
+            ? (words[0][0] + words[1][0]).toUpperCase()
+            : String(app.name || 'TV').slice(0, 2).toUpperCase();
+        img.replaceWith(fb);
+      });
 
       const label = document.createElement('span');
       label.className = 'app-card__label';
@@ -408,9 +442,12 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
   });
 
   renderUninstallGuide();
+  syncCapabilities();
 
   return {
     async refresh() {
+      syncCapabilities();
+      channelsLoaded = false;
       try {
         const data = await transport.getApps();
         if (data) {
@@ -419,6 +456,7 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
             apps: data.apps || [],
             favorites: data.favorites || [],
             hidden: data.hidden || [],
+            channels: getCapabilities().supports_atsc_channels === false ? [] : store.getState().catalog.channels,
             loaded: true,
           });
         }

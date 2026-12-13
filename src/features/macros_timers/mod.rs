@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -10,12 +10,15 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::app_state::{AppState, SleepTimerSnapshot};
+use crate::app_state::{AppState, SleepTimerSnapshot, SleepTimerState};
+use crate::features::discovery::DeviceQuery;
+use crate::features::{power, remote_input};
 use crate::shared::domain::macros::{
     default_seed_macros, HomeScreenGuard, MacroDefinition, MacroStep,
 };
 use crate::shared::domain::rca::{AppError, DiagnosticIncident};
 use crate::shared::domain::remote_keys::RemoteKey;
+use crate::shared::domain::tv_identity::DeviceKind;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -47,6 +50,7 @@ pub struct MacroDto {
     pub description: String,
     pub builtin: bool,
     pub uses_info_key: bool,
+    pub target_kind: Option<DeviceKind>,
     pub steps: Vec<MacroStepDto>,
 }
 
@@ -58,6 +62,7 @@ impl From<&MacroDefinition> for MacroDto {
             description: m.description.clone(),
             builtin: m.builtin,
             uses_info_key: m.uses_info_key(),
+            target_kind: m.target_kind,
             steps: m
                 .steps
                 .iter()
@@ -88,6 +93,8 @@ pub struct SaveMacroRequest {
     pub category: Option<String>,
     #[serde(default)]
     pub uses_info_key: Option<bool>,
+    #[serde(default)]
+    pub target_kind: Option<DeviceKind>,
     pub steps: Vec<MacroStepDto>,
 }
 
@@ -126,11 +133,14 @@ pub struct DeleteMacroResponse {
 #[derive(Debug, Deserialize)]
 pub struct SleepTimerRequest {
     pub minutes: u32,
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SleepTimerResponse {
     pub ok: bool,
+    pub device_id: Option<String>,
     pub active: bool,
     pub remaining_secs: u64,
     pub minutes: u32,
@@ -153,10 +163,13 @@ async fn load_or_seed_macros(state: &AppState) -> Vec<MacroDefinition> {
                         *item = updated.clone();
                         migrated = true;
                     }
+                } else if item.builtin && item.target_kind.is_none() {
+                    item.target_kind = Some(DeviceKind::RokuEcp);
+                    migrated = true;
                 }
             }
             if migrated {
-                tracing::info!("Macros builtin v1 migradas automáticamente a timings Roku OS 16.0.4");
+                tracing::info!("Macros builtin migradas automáticamente a Roku OS 16.0.4 / Multi-TV");
                 let _ = state.storage.save_macros(&list).await;
             }
             list
@@ -169,13 +182,30 @@ async fn load_or_seed_macros(state: &AppState) -> Vec<MacroDefinition> {
     }
 }
 
-async fn get_macros(State(state): State<Arc<AppState>>) -> Json<MacrosListResponse> {
-    let macros = load_or_seed_macros(&state).await;
+async fn get_macros(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DeviceQuery>,
+) -> Json<MacrosListResponse> {
+    let all_macros = load_or_seed_macros(&state).await;
+    let active_kind = state
+        .resolve_device(query.device_id.as_deref())
+        .await
+        .ok()
+        .map(|d| d.kind);
+
+    let filtered: Vec<MacroDto> = all_macros
+        .iter()
+        .filter(|m| active_kind.is_none_or(|k| m.is_compatible_with(k)))
+        .map(MacroDto::from)
+        .collect();
+
     let running_macro_id = state.running_macro_id.read().await.clone();
-    let sleep_timer = state.sleep_timer.lock().await.snapshot();
+    let sleep_timer = state
+        .sleep_timer_snapshot(query.device_id.as_deref())
+        .await;
 
     Json(MacrosListResponse {
-        macros: macros.iter().map(MacroDto::from).collect(),
+        macros: filtered,
         running_macro_id,
         sleep_timer,
     })
@@ -211,7 +241,6 @@ async fn post_macro(
         });
     }
 
-    // If caller explicitly marked uses_info_key=true without Info in steps, still compute from steps
     let _ = req.uses_info_key;
 
     let id = req
@@ -221,11 +250,11 @@ async fn post_macro(
         .unwrap_or_else(|| format!("custom-{}", &Uuid::new_v4().to_string()[..8]));
 
     let mut list = load_or_seed_macros(&state).await;
-    let existing_builtin = list
-        .iter()
-        .find(|m| m.id == id)
-        .map(|m| m.builtin)
-        .unwrap_or(false);
+    let existing = list.iter().find(|m| m.id == id);
+    let existing_builtin = existing.map(|m| m.builtin).unwrap_or(false);
+    let target_kind = req
+        .target_kind
+        .or_else(|| existing.and_then(|m| m.target_kind));
 
     let new_def = MacroDefinition {
         id: id.clone(),
@@ -234,10 +263,11 @@ async fn post_macro(
         category: req.category.unwrap_or_else(|| "custom".to_string()),
         steps,
         builtin: existing_builtin,
+        target_kind,
     };
 
-    if let Some(existing) = list.iter_mut().find(|m| m.id == id) {
-        *existing = new_def.clone();
+    if let Some(existing_mut) = list.iter_mut().find(|m| m.id == id) {
+        *existing_mut = new_def.clone();
     } else {
         list.push(new_def.clone());
     }
@@ -294,6 +324,7 @@ async fn delete_macro(
 
 async fn post_macro_run(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<DeviceQuery>,
     Path(id): Path<String>,
 ) -> Result<Json<RunMacroResponse>, AppError> {
     let list = load_or_seed_macros(&state).await;
@@ -302,13 +333,38 @@ async fn post_macro_run(
         .find(|m| m.id == id)
         .ok_or_else(|| AppError::from(DiagnosticIncident::macro_not_found(&id)))?;
 
-    let ip = state.current_ip().await?;
+    let dev = state.resolve_device(query.device_id.as_deref()).await?;
+    let caps = dev.capabilities();
 
-    // Enforce HomeScreenGuard when macro uses Info (*)
-    if macro_def.uses_info_key() {
+    // Reject Roku-only or Info (*) picture macros on Fire TV with HTTP 409 FEATURE_UNSUPPORTED_FOR_DEVICE
+    let blocked_on_device = !macro_def.is_compatible_with(dev.kind)
+        || (dev.kind == DeviceKind::FireTv
+            && macro_def.uses_info_key()
+            && !caps.supports_picture_info_macros);
+    if blocked_on_device {
+        let kind_label = match dev.kind {
+            DeviceKind::RokuEcp => "Roku TV",
+            DeviceKind::FireTv => "Fire TV Stick",
+        };
+        let inc = DiagnosticIncident::feature_unsupported_for_device(&macro_def.name, kind_label)
+            .with_device_room(dev.room.clone());
+        state.record_and_emit_rca(inc.clone());
+        return Err(inc.into());
+    }
+
+    // Enforce HomeScreenGuard when Roku macro uses Info (*)
+    if dev.kind == DeviceKind::RokuEcp && macro_def.uses_info_key() {
+        let ip = dev.ip.ok_or_else(|| {
+            AppError::from(DiagnosticIncident::device_not_found(format!(
+                "El dispositivo '{}' no tiene IP configurada.",
+                dev.id
+            )))
+        })?;
         let active_app = state.ecp.get_active_app(ip).await?;
         if let Err(err) = HomeScreenGuard::check(&macro_def, &active_app) {
-            state.record_and_emit_rca(err.incident().clone());
+            state.record_and_emit_rca(
+                err.incident().clone().with_device_room(dev.room.clone()),
+            );
             return Err(err);
         }
     }
@@ -336,7 +392,7 @@ async fn post_macro_run(
             if token.is_cancelled() {
                 break 'outer;
             }
-            if let Err(err) = state.ecp.keypress(ip, step.key.as_ecp_str()).await {
+            if let Err(err) = remote_input::send_keypress_to_device(&state, &dev, step.key).await {
                 exec_err = Some(err);
                 break 'outer;
             }
@@ -391,93 +447,107 @@ async fn post_macro_abort(State(state): State<Arc<AppState>>) -> Json<AbortMacro
 
 async fn post_sleep_timer(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<DeviceQuery>,
     Json(req): Json<SleepTimerRequest>,
 ) -> Result<Json<SleepTimerResponse>, AppError> {
+    let target_dev_id = req
+        .device_id
+        .as_deref()
+        .or(query.device_id.as_deref());
+    let dev = state.resolve_device(target_dev_id).await?;
+    let device_id = dev.id.clone();
     let clamped_minutes = req.minutes.min(720);
 
-    // Cancel any existing timer
-    {
-        let mut timer = state.sleep_timer.lock().await;
+    let (snap, spawn_info) = {
+        let mut timers = state.sleep_timers.lock().await;
+        let timer = timers
+            .entry(device_id.clone())
+            .or_insert_with(SleepTimerState::default);
+
         if let Some(prev) = timer.cancel_token.take() {
             prev.cancel();
         }
+
         if clamped_minutes == 0 {
             timer.active = false;
             timer.ends_at = None;
             timer.total_minutes = 0;
-            let snap = timer.snapshot();
-            drop(timer);
-            emit_timer_sse(&state, &snap);
-            return Ok(Json(SleepTimerResponse {
-                ok: true,
-                active: snap.active,
-                remaining_secs: snap.remaining_secs,
-                minutes: snap.minutes,
-                ends_at_unix: snap.ends_at_unix,
-            }));
+            (timer.snapshot(Some(device_id.clone())), None)
+        } else {
+            let duration = Duration::from_secs(u64::from(clamped_minutes) * 60);
+            let ends_at = Utc::now() + chrono::Duration::seconds(duration.as_secs() as i64);
+            let token = CancellationToken::new();
+
+            timer.active = true;
+            timer.ends_at = Some(ends_at);
+            timer.total_minutes = clamped_minutes;
+            timer.cancel_token = Some(token.clone());
+
+            (
+                timer.snapshot(Some(device_id.clone())),
+                Some((duration, token)),
+            )
         }
+    };
 
-        let duration = Duration::from_secs(u64::from(clamped_minutes) * 60);
-        let ends_at = Utc::now() + chrono::Duration::seconds(duration.as_secs() as i64);
-        let token = CancellationToken::new();
-
-        timer.active = true;
-        timer.ends_at = Some(ends_at);
-        timer.total_minutes = clamped_minutes;
-        timer.cancel_token = Some(token.clone());
-
-        let snap = timer.snapshot();
-        drop(timer);
-
+    if state.active_device_id().await.as_deref() == Some(device_id.as_str()) {
         emit_timer_sse(&state, &snap);
+    }
 
-        // Spawn 24/7 server-side tokio timer that fires discrete PowerOff even if browser closes
+    if let Some((duration, token)) = spawn_info {
+        // Spawn 24/7 server-side tokio timer bound to `device_id` (isolated even if user switches rooms)
         let timer_state = state.clone();
+        let target_id = device_id.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = token.cancelled() => {}
                 _ = tokio::time::sleep(duration) => {
-                    if let Ok(ip) = timer_state.current_ip().await {
-                        if let Err(err) = timer_state
-                            .ecp
-                            .keypress(ip, RemoteKey::PowerOff.as_ecp_str())
-                            .await
-                        {
-                            tracing::warn!("SleepTimer PowerOff falló: {:?}", err);
-                            timer_state.record_and_emit_rca(err.into_incident());
-                        } else {
-                            tracing::info!("SleepTimer completado: PowerOff discreto enviado a {ip}");
-                        }
+                    if let Err(err) = power::power_off_device(&timer_state, &target_id).await {
+                        tracing::warn!(device_id = %target_id, "SleepTimer power_off falló: {:?}", err);
+                        timer_state.record_and_emit_rca(err.into_incident());
+                    } else {
+                        tracing::info!(device_id = %target_id, "SleepTimer completado: apagado enviado al dispositivo objetivo");
                     }
 
                     let cleared_snap = {
-                        let mut t = timer_state.sleep_timer.lock().await;
-                        t.active = false;
-                        t.ends_at = None;
-                        t.total_minutes = 0;
-                        t.cancel_token = None;
-                        t.snapshot()
+                        let mut timers = timer_state.sleep_timers.lock().await;
+                        if let Some(t) = timers.get_mut(&target_id) {
+                            t.active = false;
+                            t.ends_at = None;
+                            t.total_minutes = 0;
+                            t.cancel_token = None;
+                            t.snapshot(Some(target_id.clone()))
+                        } else {
+                            SleepTimerSnapshot {
+                                device_id: Some(target_id.clone()),
+                                ..Default::default()
+                            }
+                        }
                     };
-                    emit_timer_sse(&timer_state, &cleared_snap);
+                    if timer_state.active_device_id().await.as_deref() == Some(target_id.as_str()) {
+                        emit_timer_sse(&timer_state, &cleared_snap);
+                    }
                     timer_state.notify_user_activity();
                 }
             }
         });
-
-        Ok(Json(SleepTimerResponse {
-            ok: true,
-            active: snap.active,
-            remaining_secs: snap.remaining_secs,
-            minutes: snap.minutes,
-            ends_at_unix: snap.ends_at_unix,
-        }))
     }
+
+    Ok(Json(SleepTimerResponse {
+        ok: true,
+        device_id: snap.device_id,
+        active: snap.active,
+        remaining_secs: snap.remaining_secs,
+        minutes: snap.minutes,
+        ends_at_unix: snap.ends_at_unix,
+    }))
 }
 
 fn emit_timer_sse(state: &AppState, snap: &SleepTimerSnapshot) {
     state.emit_sse(
         "timer",
         json!({
+            "device_id": snap.device_id,
             "active": snap.active,
             "remaining_secs": snap.remaining_secs,
             "minutes": snap.minutes,

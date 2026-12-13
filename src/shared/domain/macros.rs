@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::shared::domain::catalog::ActiveApp;
 use crate::shared::domain::rca::{AppError, DiagnosticIncident};
 use crate::shared::domain::remote_keys::RemoteKey;
+use crate::shared::domain::tv_identity::DeviceKind;
 
 fn default_repeat() -> u8 {
     1
@@ -25,12 +26,19 @@ pub struct MacroDefinition {
     pub steps: Vec<MacroStep>,
     #[serde(default)]
     pub builtin: bool,
+    #[serde(default)]
+    pub target_kind: Option<DeviceKind>,
 }
 
 impl MacroDefinition {
     /// Returns `true` if any step in this macro presses `Info` (`*`).
     pub fn uses_info_key(&self) -> bool {
         self.steps.iter().any(|s| s.key == RemoteKey::Info)
+    }
+
+    /// Returns `true` if this macro can run on `kind` (`None` means compatible with all devices).
+    pub fn is_compatible_with(&self, kind: DeviceKind) -> bool {
+        self.target_kind.is_none_or(|t| t == kind)
     }
 }
 
@@ -56,6 +64,7 @@ pub fn default_seed_macros() -> Vec<MacroDefinition> {
             description: "Abre menú * → Ajustes de imagen → Brillo de TV → sube 4 opciones hasta Más oscuro y cierra.".to_string(),
             category: "picture".to_string(),
             builtin: true,
+            target_kind: Some(DeviceKind::RokuEcp),
             steps: vec![
                 MacroStep { key: RemoteKey::Info, delay_after_ms: 850, repeat: 1 },
                 MacroStep { key: RemoteKey::Select, delay_after_ms: 550, repeat: 2 },
@@ -70,6 +79,7 @@ pub fn default_seed_macros() -> Vec<MacroDefinition> {
             description: "Abre menú * → Ajustes de imagen → Brillo de TV → baja 4 opciones hasta Más brillante y cierra.".to_string(),
             category: "picture".to_string(),
             builtin: true,
+            target_kind: Some(DeviceKind::RokuEcp),
             steps: vec![
                 MacroStep { key: RemoteKey::Info, delay_after_ms: 850, repeat: 1 },
                 MacroStep { key: RemoteKey::Select, delay_after_ms: 550, repeat: 2 },
@@ -84,6 +94,7 @@ pub fn default_seed_macros() -> Vec<MacroDefinition> {
             description: "Abre menú * → Ajustes de imagen → baja a Modo de imagen, cambia preset y cierra.".to_string(),
             category: "picture".to_string(),
             builtin: true,
+            target_kind: Some(DeviceKind::RokuEcp),
             steps: vec![
                 MacroStep { key: RemoteKey::Info, delay_after_ms: 850, repeat: 1 },
                 MacroStep { key: RemoteKey::Select, delay_after_ms: 550, repeat: 1 },
@@ -98,6 +109,7 @@ pub fn default_seed_macros() -> Vec<MacroDefinition> {
             description: "Abre menú * → Ajustes de sonido → Nivelación de volumen / Modo Noche y cierra.".to_string(),
             category: "audio".to_string(),
             builtin: true,
+            target_kind: Some(DeviceKind::RokuEcp),
             steps: vec![
                 MacroStep { key: RemoteKey::Info, delay_after_ms: 850, repeat: 1 },
                 MacroStep { key: RemoteKey::Down, delay_after_ms: 350, repeat: 1 },
@@ -156,6 +168,7 @@ mod tests {
             description: "Solo navega".to_string(),
             category: "custom".to_string(),
             builtin: false,
+            target_kind: None,
             steps: vec![MacroStep {
                 key: RemoteKey::Home,
                 delay_after_ms: 200,

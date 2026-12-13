@@ -1,17 +1,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::app_state::AppState;
+use crate::app_state::{AppState, DeviceRuntimeState};
+use crate::features::discovery::DeviceQuery;
 use crate::shared::domain::audio_plan::{VolumePlan, DEFAULT_VOLUME_STEP_DELAY_MS};
 use crate::shared::domain::rca::{AppError, DiagnosticIncident, RootCauseCode};
 use crate::shared::domain::remote_keys::RemoteKey;
+use crate::shared::domain::tv_identity::{DeviceKind, PrivateIpv4, VolumeCapability};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -26,6 +28,7 @@ pub struct AudioResponse {
     pub volume: u8,
     pub muted: bool,
     pub available: bool,
+    pub mode: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,29 +65,63 @@ pub struct VolumeMuteResponse {
     pub volume: u8,
 }
 
-async fn get_audio(State(state): State<Arc<AppState>>) -> Result<Json<AudioResponse>, AppError> {
-    let ip = match state.current_ip().await {
-        Ok(ip) => ip,
+pub fn audio_mode_str(dev: &DeviceRuntimeState) -> &'static str {
+    match dev.capabilities().volume_mode {
+        VolumeCapability::Absolute0To100 => "absolute",
+        VolumeCapability::RelativeStepsOnly => "relative_cec_bt",
+        VolumeCapability::UnsupportedIrOnly => "ir_only",
+    }
+}
+
+async fn get_audio(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DeviceQuery>,
+) -> Result<Json<AudioResponse>, AppError> {
+    let dev = match state.resolve_device(query.device_id.as_deref()).await {
+        Ok(d) => d,
         Err(_) => {
             return Ok(Json(AudioResponse {
                 volume: 0,
                 muted: false,
                 available: false,
+                mode: "ir_only".to_string(),
             }));
         }
+    };
+
+    if dev.kind == DeviceKind::FireTv {
+        let mode = audio_mode_str(&dev).to_string();
+        return Ok(Json(AudioResponse {
+            volume: 0,
+            muted: false,
+            available: false,
+            mode,
+        }));
+    }
+
+    let Some(ip) = dev.ip else {
+        return Ok(Json(AudioResponse {
+            volume: 0,
+            muted: false,
+            available: false,
+            mode: "absolute".to_string(),
+        }));
     };
 
     match state.ecp.get_audio_device(ip).await {
         Ok(audio) => {
             {
-                let mut tv = state.tv.write().await;
-                tv.audio = Some(audio.clone());
+                let mut reg = state.registry.write().await;
+                if let Some(d) = reg.get_mut(&dev.id) {
+                    d.audio = Some(audio.clone());
+                }
             }
-            emit_audio_sse(&state, audio.volume, audio.muted, true);
+            emit_audio_sse(&state, audio.volume, audio.muted, true, "absolute");
             Ok(Json(AudioResponse {
                 volume: audio.volume,
                 muted: audio.muted,
                 available: true,
+                mode: "absolute".to_string(),
             }))
         }
         Err(err) if err.incident().code == RootCauseCode::EcpPermissionLimited => {
@@ -92,18 +129,19 @@ async fn get_audio(State(state): State<Arc<AppState>>) -> Result<Json<AudioRespo
             Err(err)
         }
         Err(_) => {
-            let cached = state.tv.read().await.audio.clone();
-            if let Some(a) = cached {
+            if let Some(a) = dev.audio {
                 Ok(Json(AudioResponse {
                     volume: a.volume,
                     muted: a.muted,
                     available: false,
+                    mode: "absolute".to_string(),
                 }))
             } else {
                 Ok(Json(AudioResponse {
                     volume: 0,
                     muted: false,
                     available: false,
+                    mode: "absolute".to_string(),
                 }))
             }
         }
@@ -112,10 +150,55 @@ async fn get_audio(State(state): State<Arc<AppState>>) -> Result<Json<AudioRespo
 
 async fn post_volume_step(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<DeviceQuery>,
     Json(req): Json<VolumeStepRequest>,
 ) -> Result<Json<VolumeStepResponse>, AppError> {
+    let dev = state.resolve_device(query.device_id.as_deref()).await?;
+    let ip = dev.ip.ok_or_else(|| {
+        AppError::from(DiagnosticIncident::device_not_found(format!(
+            "El dispositivo '{}' no tiene IP configurada.",
+            dev.id
+        )))
+    })?;
+
+    if dev.kind == DeviceKind::FireTv {
+        let cfg = dev.firetv_config.as_ref();
+        let allowed = cfg.is_some_and(|c| c.adb_enabled && c.cec_volume_enabled);
+        if !allowed {
+            let inc = DiagnosticIncident::firetv_volume_unsupported(
+                "POST /api/volume/step bloqueado en Fire TV sin ADB + Audio CEC/Bluetooth.",
+            )
+            .with_device_room(dev.room.clone());
+            state.record_and_emit_rca(inc.clone());
+            return Err(inc.into());
+        }
+        if req.delta == 0 {
+            return Ok(Json(VolumeStepResponse {
+                ok: true,
+                volume: 0,
+                muted: false,
+                steps_sent: 0,
+            }));
+        }
+        let keys = state.storage.load_or_create_adb_keys().await?;
+        let clamped_steps = req.delta.unsigned_abs().min(20) as u8;
+        let keycode = if req.delta > 0 { 24 } else { 25 };
+        for idx in 0..clamped_steps {
+            state.firetv.adb_keyevent(ip, &keys, keycode).await?;
+            if idx + 1 < clamped_steps {
+                tokio::time::sleep(Duration::from_millis(DEFAULT_VOLUME_STEP_DELAY_MS)).await;
+            }
+        }
+        state.notify_user_activity();
+        return Ok(Json(VolumeStepResponse {
+            ok: true,
+            volume: 0,
+            muted: false,
+            steps_sent: clamped_steps,
+        }));
+    }
+
     if req.delta == 0 {
-        let ip = state.current_ip().await?;
         let audio = state.ecp.get_audio_device(ip).await?;
         return Ok(Json(VolumeStepResponse {
             ok: true,
@@ -125,7 +208,6 @@ async fn post_volume_step(
         }));
     }
 
-    let ip = state.current_ip().await?;
     let clamped_steps = req.delta.unsigned_abs().min(20) as u8;
     let key = if req.delta > 0 {
         RemoteKey::VolumeUp
@@ -140,7 +222,7 @@ async fn post_volume_step(
         }
     }
 
-    let (volume, muted) = refresh_audio(&state, ip).await;
+    let (volume, muted) = refresh_roku_audio(&state, &dev.id, ip).await;
     state.notify_user_activity();
     Ok(Json(VolumeStepResponse {
         ok: true,
@@ -152,6 +234,7 @@ async fn post_volume_step(
 
 async fn post_volume_target(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<DeviceQuery>,
     Json(req): Json<VolumeTargetRequest>,
 ) -> Result<Json<VolumeTargetResponse>, AppError> {
     if req.target > 100 {
@@ -162,7 +245,24 @@ async fn post_volume_target(
         .into());
     }
 
-    let ip = state.current_ip().await?;
+    let dev = state.resolve_device(query.device_id.as_deref()).await?;
+
+    if dev.kind == DeviceKind::FireTv {
+        let inc = DiagnosticIncident::firetv_volume_unsupported(format!(
+            "POST /api/volume/target ({}%) no soportado en Fire TV Stick.",
+            req.target
+        ))
+        .with_device_room(dev.room.clone());
+        state.record_and_emit_rca(inc.clone());
+        return Err(inc.into());
+    }
+
+    let ip = dev.ip.ok_or_else(|| {
+        AppError::from(DiagnosticIncident::device_not_found(format!(
+            "El dispositivo '{}' no tiene IP configurada.",
+            dev.id
+        )))
+    })?;
 
     // Cancel any previous volume ramp and install a fresh CancellationToken
     let token = CancellationToken::new();
@@ -192,7 +292,7 @@ async fn post_volume_target(
         }
     }
 
-    let (volume, muted) = refresh_audio(&state, ip).await;
+    let (volume, muted) = refresh_roku_audio(&state, &dev.id, ip).await;
     state.notify_user_activity();
     Ok(Json(VolumeTargetResponse {
         ok: true,
@@ -205,15 +305,44 @@ async fn post_volume_target(
 
 async fn post_volume_mute(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<DeviceQuery>,
 ) -> Result<Json<VolumeMuteResponse>, AppError> {
-    let ip = state.current_ip().await?;
+    let dev = state.resolve_device(query.device_id.as_deref()).await?;
+    let ip = dev.ip.ok_or_else(|| {
+        AppError::from(DiagnosticIncident::device_not_found(format!(
+            "El dispositivo '{}' no tiene IP configurada.",
+            dev.id
+        )))
+    })?;
+
+    if dev.kind == DeviceKind::FireTv {
+        let cfg = dev.firetv_config.as_ref();
+        let allowed = cfg.is_some_and(|c| c.adb_enabled && c.cec_volume_enabled);
+        if !allowed {
+            let inc = DiagnosticIncident::firetv_volume_unsupported(
+                "POST /api/volume/mute bloqueado en Fire TV sin ADB + Audio CEC/Bluetooth.",
+            )
+            .with_device_room(dev.room.clone());
+            state.record_and_emit_rca(inc.clone());
+            return Err(inc.into());
+        }
+        let keys = state.storage.load_or_create_adb_keys().await?;
+        state.firetv.adb_keyevent(ip, &keys, 164).await?;
+        state.notify_user_activity();
+        return Ok(Json(VolumeMuteResponse {
+            ok: true,
+            muted: false,
+            volume: 0,
+        }));
+    }
+
     state
         .ecp
         .keypress(ip, RemoteKey::VolumeMute.as_ecp_str())
         .await?;
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    let (volume, muted) = refresh_audio(&state, ip).await;
+    let (volume, muted) = refresh_roku_audio(&state, &dev.id, ip).await;
     state.notify_user_activity();
     Ok(Json(VolumeMuteResponse {
         ok: true,
@@ -222,33 +351,36 @@ async fn post_volume_mute(
     }))
 }
 
-async fn refresh_audio(
-    state: &AppState,
-    ip: crate::shared::domain::tv_identity::PrivateIpv4,
-) -> (u8, bool) {
+async fn refresh_roku_audio(state: &AppState, device_id: &str, ip: PrivateIpv4) -> (u8, bool) {
     match state.ecp.get_audio_device(ip).await {
         Ok(audio) => {
             {
-                let mut tv = state.tv.write().await;
-                tv.audio = Some(audio.clone());
+                let mut reg = state.registry.write().await;
+                if let Some(d) = reg.get_mut(device_id) {
+                    d.audio = Some(audio.clone());
+                }
             }
-            emit_audio_sse(state, audio.volume, audio.muted, true);
+            emit_audio_sse(state, audio.volume, audio.muted, true, "absolute");
             (audio.volume, audio.muted)
         }
         Err(_) => {
-            let cached = state.tv.read().await.audio.clone();
-            cached.map(|a| (a.volume, a.muted)).unwrap_or((0, false))
+            let reg = state.registry.read().await;
+            reg.get(device_id)
+                .and_then(|d| d.audio.as_ref())
+                .map(|a| (a.volume, a.muted))
+                .unwrap_or((0, false))
         }
     }
 }
 
-fn emit_audio_sse(state: &AppState, volume: u8, muted: bool, available: bool) {
+fn emit_audio_sse(state: &AppState, volume: u8, muted: bool, available: bool, mode: &str) {
     state.emit_sse(
         "audio",
         json!({
             "volume": volume,
             "muted": muted,
-            "available": available
+            "available": available,
+            "mode": mode
         }),
     );
 }

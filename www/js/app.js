@@ -24,6 +24,14 @@ const BANNER_RCA_CODES = new Set([
   'RFC1918_SECURITY_REJECT',
   'DHCP_IP_DRIFT_HEALED',
   'PROXY_UNREACHABLE',
+  'FIRETV_PIN_REQUIRED',
+  'FIRETV_PIN_INVALID',
+  'FIRETV_USB_POWER_SUSPECTED',
+  'FIRETV_ADB_UNAUTHORIZED',
+  'FIRETV_REQUEST_FAILED',
+  'FIRETV_VOLUME_UNSUPPORTED',
+  'FIRETV_VEGA_OS_UNSUPPORTED',
+  'FEATURE_UNSUPPORTED_FOR_DEVICE',
 ]);
 
 function initTabs(onTabActivate) {
@@ -94,7 +102,13 @@ function initTabs(onTabActivate) {
   };
 }
 
-function initHeaderAndPower({ transport, store, onRcaError }) {
+function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, onAddTv }) {
+  const switcherWrap = document.getElementById('device-switcher');
+  const switcherBtn = document.getElementById('btn-device-switcher');
+  const switcherMenu = document.getElementById('device-switcher-menu');
+  const switcherList = document.getElementById('device-switcher-list');
+  const btnSwitcherAdd = document.getElementById('btn-switcher-add-tv');
+
   const statusDot = document.getElementById('tv-status-dot');
   const tvNameEl = document.getElementById('tv-name');
   const tvSubtitleEl = document.getElementById('tv-subtitle');
@@ -106,16 +120,191 @@ function initHeaderAndPower({ transport, store, onRcaError }) {
   const npMeta = document.getElementById('np-meta');
 
   const dialogPowerOff = document.getElementById('dialog-power-off');
+  const dialogPowerTitle = document.getElementById('dialog-power-title');
+  const dialogPowerDesc = document.getElementById('dialog-power-desc');
   const btnPowerCancel = document.getElementById('btn-power-cancel');
   const btnPowerConfirm = document.getElementById('btn-power-confirm');
 
+  const closeSwitcher = () => {
+    if (!switcherMenu || !switcherBtn) return;
+    switcherMenu.hidden = true;
+    switcherBtn.setAttribute('aria-expanded', 'false');
+  };
+
+  const toggleSwitcher = () => {
+    if (!switcherMenu || !switcherBtn) return;
+    const willOpen = switcherMenu.hidden;
+    switcherMenu.hidden = !willOpen;
+    switcherBtn.setAttribute('aria-expanded', String(willOpen));
+  };
+
+  switcherBtn?.addEventListener('click', (event) => {
+    event.stopPropagation();
+    haptic(8);
+    toggleSwitcher();
+  });
+
+  document.addEventListener('click', (event) => {
+    if (switcherMenu && !switcherMenu.hidden && switcherWrap && !switcherWrap.contains(event.target)) {
+      closeSwitcher();
+    }
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && switcherMenu && !switcherMenu.hidden) {
+      closeSwitcher();
+      switcherBtn?.focus();
+    }
+  });
+
+  btnSwitcherAdd?.addEventListener('click', () => {
+    haptic(10);
+    closeSwitcher();
+    onAddTv?.();
+  });
+
+  const renderSwitcherList = () => {
+    if (!switcherList) return;
+    const { devices, active_device_id } = store.getState();
+
+    if (!devices.length) {
+      switcherList.innerHTML = '<p class="helper-text" style="padding: 8px 10px;">Sin televisores vinculados.</p>';
+      return;
+    }
+
+    switcherList.replaceChildren();
+    for (const dev of devices) {
+      const isActive = dev.id === active_device_id;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.role = 'option';
+      btn.className = `device-switcher__item${isActive ? ' is-active' : ''}`;
+      btn.setAttribute('aria-selected', String(isActive));
+
+      const main = document.createElement('div');
+      main.className = 'device-switcher__item-main';
+
+      const dot = document.createElement('span');
+      dot.className = 'status-dot';
+      dot.dataset.state = dev.online
+        ? dev.power_mode === 'PowerOn' || dev.power_mode === 'Awake'
+          ? 'online'
+          : 'standby'
+        : 'offline';
+
+      const textWrap = document.createElement('div');
+      textWrap.className = 'device-switcher__item-text';
+
+      const roomEl = document.createElement('span');
+      roomEl.className = 'device-switcher__item-room';
+      roomEl.textContent = dev.room || 'Sin habitación';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'device-switcher__item-name';
+      nameEl.textContent = dev.friendly_name || dev.ip || dev.id;
+
+      textWrap.append(roomEl, nameEl);
+      main.append(dot, textWrap);
+
+      const badge = document.createElement('span');
+      const isFireTv = dev.kind === 'fire_tv';
+      badge.className = `device-switcher__kind-badge ${isFireTv ? 'device-switcher__kind-badge--firetv' : 'device-switcher__kind-badge--roku'}`;
+      badge.textContent = isFireTv ? 'Fire TV' : 'Roku';
+
+      btn.append(main, badge);
+      btn.addEventListener('click', async () => {
+        haptic(12);
+        closeSwitcher();
+        if (isActive) return;
+        try {
+          const res = await transport.activateDevice(dev.id);
+          if (res?.devices) {
+            store.setDevices(res);
+          } else {
+            store.setDevices(store.getState().devices, dev.id);
+          }
+          showToast(`Cambiado a ${dev.room || dev.friendly_name}`);
+          onDeviceActivated?.();
+        } catch (err) {
+          onRcaError(err);
+        }
+      });
+
+      switcherList.appendChild(btn);
+    }
+
+    // Also render the always-visible 1-tap Quick Device Switcher Bar
+    const quickBar = document.getElementById('quick-device-bar');
+    if (quickBar) {
+      quickBar.replaceChildren();
+      for (const dev of devices) {
+        const isActive = dev.id === active_device_id;
+        const isFireTv = dev.kind === 'fire_tv';
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = `quick-device-pill${isActive ? ' is-active' : ''}`;
+        pill.dataset.kind = dev.kind || 'roku_ecp';
+        pill.setAttribute('aria-pressed', String(isActive));
+
+        const dot = document.createElement('span');
+        dot.className = 'status-dot';
+        dot.dataset.state = dev.online
+          ? dev.power_mode === 'PowerOn' || dev.power_mode === 'Awake'
+            ? 'online'
+            : 'standby'
+          : 'offline';
+
+        const label = document.createElement('span');
+        label.textContent = dev.room || dev.friendly_name || dev.id;
+
+        const tag = document.createElement('span');
+        tag.className = `quick-device-pill__tag ${isFireTv ? 'quick-device-pill__tag--firetv' : 'quick-device-pill__tag--roku'}`;
+        tag.textContent = isFireTv ? 'Fire TV' : 'Roku';
+
+        pill.append(dot, label, tag);
+        pill.addEventListener('click', async () => {
+          haptic(12);
+          if (isActive) return;
+          try {
+            const res = await transport.activateDevice(dev.id);
+            if (res?.devices) {
+              store.setDevices(res);
+            } else {
+              store.setDevices(store.getState().devices, dev.id);
+            }
+            showToast(`Control: ${dev.room || dev.friendly_name}`);
+            onDeviceActivated?.();
+          } catch (err) {
+            onRcaError(err);
+          }
+        });
+        quickBar.appendChild(pill);
+      }
+
+      const addPill = document.createElement('button');
+      addPill.type = 'button';
+      addPill.className = 'quick-device-pill quick-device-pill--add';
+      addPill.textContent = '＋ TV';
+      addPill.title = 'Vincular otra TV o Fire TV Stick';
+      addPill.addEventListener('click', () => {
+        haptic(10);
+        onAddTv?.();
+      });
+      quickBar.appendChild(addPill);
+    }
+  };
+
   const isTvOn = () => {
     const { online, power_mode } = store.getState().tv;
-    return online && power_mode === 'PowerOn';
+    return online && (power_mode === 'PowerOn' || power_mode === 'Awake');
   };
 
   const render = () => {
     const { tv, sseConnected } = store.getState();
+    const caps = tv.capabilities || {};
+    const isCecPower = Boolean(caps.supports_hdmi_cec_power);
+    const isFireTvTheme = tv.device_kind === 'fire_tv' || isCecPower;
+    document.documentElement.dataset.deviceTheme = isFireTvTheme ? 'firetv' : 'roku';
     const on = isTvOn();
 
     let dotState = 'connecting';
@@ -125,35 +314,52 @@ function initHeaderAndPower({ transport, store, onRcaError }) {
 
     if (statusDot) statusDot.dataset.state = dotState;
     if (npDot) npDot.dataset.state = on ? 'online' : 'offline';
-    if (tvNameEl && tv.tv_name) tvNameEl.textContent = tv.tv_name;
+    if (tvNameEl) {
+      const roomLabel = tv.tv_location ? `${tv.tv_location} · ` : '';
+      tvNameEl.textContent = `${roomLabel}${tv.tv_name || 'TV'}`;
+    }
 
     if (tvSubtitleEl) {
-      const roomPrefix = tv.tv_location ? `${tv.tv_location} · ` : '';
       if (on) {
         const rtt = typeof tv.rtt_ms === 'number' ? ` · ${tv.rtt_ms} ms` : '';
-        tvSubtitleEl.textContent = `${roomPrefix}${tv.tv_ip || 'LAN'} · Encendida${rtt}`;
+        tvSubtitleEl.textContent = `${tv.tv_ip || 'LAN'} · Encendida${rtt}`;
       } else if (tv.online) {
-        tvSubtitleEl.textContent = `${roomPrefix}${tv.tv_ip || 'LAN'} · En reposo (${tv.power_mode})`;
+        tvSubtitleEl.textContent = `${tv.tv_ip || 'LAN'} · En reposo (${tv.power_mode})`;
       } else {
         tvSubtitleEl.textContent = sseConnected
-          ? `${roomPrefix}TV en reposo profundo / sin respuesta`
-          : `${roomPrefix}Reconectando…`;
+          ? 'TV en reposo profundo / sin respuesta'
+          : 'Reconectando…';
       }
     }
 
     if (powerBtn) powerBtn.dataset.power = on ? 'on' : 'off';
     if (powerLabel) powerLabel.textContent = on ? 'Apagar' : 'Encender';
 
+    // Power-off confirmation modal text (capability-driven)
+    if (dialogPowerTitle) {
+      dialogPowerTitle.textContent = `¿Apagar ${tv.tv_name || 'la TV'}?`;
+    }
+    if (dialogPowerDesc) {
+      dialogPowerDesc.textContent = isCecPower
+        ? 'Se enviará reposo por red + HDMI-CEC Standby. Algunas TVs antiguas pueden mostrar "Sin señal" hasta su auto-apagado.'
+        : 'Se enviará el comando discreto PowerOff para poner el televisor en reposo.';
+    }
+
     // Now Playing bar
-    const appName = tv.active_app?.name || (on ? 'Roku Home' : 'TV en reposo');
+    const defaultHomeLabel = isCecPower ? 'Fire TV Home' : 'Roku Home';
+    const appName = tv.active_app?.name || (on ? defaultHomeLabel : 'TV en reposo');
     if (npAppName) npAppName.textContent = appName;
     if (npMeta) {
       if (tv.active_channel) {
         npMeta.textContent = `Antena ATSC · Canal ${tv.active_channel}`;
       } else if (on) {
-        npMeta.textContent = tv.active_app?.is_home ? 'Pantalla de inicio' : 'Reproduciendo en Hisense 40H4+';
+        npMeta.textContent = tv.active_app?.is_home
+          ? 'Pantalla de inicio'
+          : `Activo en ${tv.tv_name || 'TV'}`;
       } else {
-        npMeta.textContent = 'Pulsa Encender para despertar por WoWLAN';
+        npMeta.textContent = isCecPower
+          ? 'Pulsa Encender para despertar por HDMI-CEC'
+          : 'Pulsa Encender para despertar por WoWLAN';
       }
     }
   };
@@ -165,7 +371,8 @@ function initHeaderAndPower({ transport, store, onRcaError }) {
       return;
     }
 
-    showToast('Despertando TV (Smart Wake WoWLAN)…');
+    const isCecPower = Boolean(store.getState().tv.capabilities?.supports_hdmi_cec_power);
+    showToast(isCecPower ? 'Despertando por HDMI-CEC…' : 'Despertando TV (Smart Wake WoWLAN)…');
     try {
       const res = await transport.setPower('on');
       if (res) {
@@ -189,7 +396,8 @@ function initHeaderAndPower({ transport, store, onRcaError }) {
       const res = await transport.setPower('off');
       if (res) {
         store.patchTv({ power_mode: res.power_mode || 'DisplayOff' });
-        showToast('Comando PowerOff enviado');
+        const isCecPower = Boolean(store.getState().tv.capabilities?.supports_hdmi_cec_power);
+        showToast(isCecPower ? 'Comando Sleep / HDMI-CEC enviado' : 'Comando PowerOff enviado');
       }
     } catch (err) {
       onRcaError(err);
@@ -198,9 +406,11 @@ function initHeaderAndPower({ transport, store, onRcaError }) {
 
   store.subscribe((_, slice) => {
     if (slice === 'tv' || slice === 'sse') render();
+    if (slice === 'devices' || slice === 'tv') renderSwitcherList();
   });
 
   render();
+  renderSwitcherList();
 }
 
 function bootstrap() {
@@ -223,13 +433,35 @@ function bootstrap() {
   };
 
   initDialogs();
-  initHeaderAndPower({ transport, store, onRcaError });
 
   let tabController = null;
   const switchTab = (tabId) => tabController?.switchTab(tabId);
+  let setupFeature = null;
+
+  const refreshActiveDeviceSlices = () => {
+    store.patchCatalog({ inputs: [], apps: [], channels: [], loaded: false });
+    store.patchMacros({ loaded: false });
+    audioFeature.refresh();
+    appsFeature.refresh();
+    macrosFeature.refresh();
+    diagFeature.refresh();
+  };
+
+  initHeaderAndPower({
+    transport,
+    store,
+    onRcaError,
+    onDeviceActivated: () => refreshActiveDeviceSlices(),
+    onAddTv: () => setupFeature?.openSetup({ autoScan: true, mode: 'add' }),
+  });
 
   initRemoteFeature({ transport, store, onRcaError });
-  const audioFeature = initAudioFeature({ transport, store, onRcaError });
+  const audioFeature = initAudioFeature({
+    transport,
+    store,
+    onRcaError,
+    onOpenAdbSetup: () => setupFeature?.openSetup({ autoScan: false, mode: 'edit', openAdb: true }),
+  });
   const appsFeature = initAppsChannelsFeature({ transport, store, onRcaError, switchTab });
   initKeyboardFeature({ transport, onRcaError });
   const macrosFeature = initMacrosTimersFeature({
@@ -238,17 +470,18 @@ function bootstrap() {
     onRcaError,
     switchTab,
   });
-  const diagFeature = initDiagnosticsFeature({ transport, store, onRcaError });
-  const setupFeature = initSetupFeature({
+  const diagFeature = initDiagnosticsFeature({
     transport,
     store,
     onRcaError,
-    onSaved: () => {
-      audioFeature.refresh();
-      appsFeature.refresh();
-      macrosFeature.refresh();
-      diagFeature.refresh();
-    },
+    onOpenSetup: ({ openAdb = false } = {}) =>
+      setupFeature?.openSetup({ autoScan: false, mode: 'edit', openAdb }),
+  });
+  setupFeature = initSetupFeature({
+    transport,
+    store,
+    onRcaError,
+    onSaved: () => refreshActiveDeviceSlices(),
   });
 
   tabController = initTabs((tabId) => {
@@ -288,10 +521,16 @@ function bootstrap() {
     onRcaAlert(payload) {
       if (payload) store.setRcaAlert(payload);
     },
+    onDevices(payload) {
+      if (payload) store.setDevices(payload);
+    },
   });
 
   // Initial parallel hydration (< 100 ms)
   Promise.allSettled([
+    transport.getDevices().then((res) => {
+      if (res) store.setDevices(res);
+    }),
     transport.getLanInfo().then((info) => {
       if (info) {
         store.patchTv({

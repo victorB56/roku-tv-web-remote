@@ -54,7 +54,7 @@ export class WebProxyTransport extends RokuTransport {
     return data;
   }
 
-  // 1. Discovery & Setup
+  // 1. Discovery, Multi-TV Devices & Setup
   getLanInfo() {
     return this.#request('GET', '/api/lan-info');
   }
@@ -74,6 +74,36 @@ export class WebProxyTransport extends RokuTransport {
 
   saveSetup(payload) {
     return this.#request('POST', '/api/setup/save', payload);
+  }
+
+  getDevices() {
+    return this.#request('GET', '/api/devices');
+  }
+
+  activateDevice(id) {
+    return this.#request('POST', `/api/devices/${encodeURIComponent(id)}/activate`, {});
+  }
+
+  deleteDevice(id) {
+    return this.#request('DELETE', `/api/devices/${encodeURIComponent(id)}`);
+  }
+
+  fireTvDisplayPin(ip, friendlyName = 'Control TV Hub') {
+    const payload = { ip };
+    if (friendlyName) payload.friendly_name = friendlyName;
+    return this.#request('POST', '/api/devices/firetv/pin/display', payload);
+  }
+
+  fireTvVerifyPin(ip, pin, deviceId = null) {
+    const payload = { ip, pin };
+    if (deviceId) payload.device_id = deviceId;
+    return this.#request('POST', '/api/devices/firetv/pin/verify', payload);
+  }
+
+  fireTvConnectAdb(ip, deviceId = null) {
+    const payload = { ip };
+    if (deviceId) payload.device_id = deviceId;
+    return this.#request('POST', '/api/devices/firetv/adb/connect', payload);
   }
 
   // 2. Power
@@ -168,6 +198,7 @@ export class WebProxyTransport extends RokuTransport {
     bindJsonEvent('audio', handlers.onAudio);
     bindJsonEvent('timer', handlers.onTimer);
     bindJsonEvent('rca_alert', handlers.onRcaAlert);
+    bindJsonEvent('devices', handlers.onDevices);
 
     source.onopen = () => {
       handlers.onOpen?.();

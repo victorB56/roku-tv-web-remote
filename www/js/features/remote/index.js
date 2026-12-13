@@ -11,6 +11,25 @@ const SWIPE_THRESHOLD_PX = 38;
  * - PC keyboard shortcuts when not typing in an input or modal
  */
 export function initRemoteFeature({ transport, store, onRcaError }) {
+  const infoBtn = document.getElementById('btn-remote-info');
+  const infoIcon = document.getElementById('btn-remote-info-icon');
+  const infoLabel = document.getElementById('btn-remote-info-label');
+
+  const syncCapabilities = () => {
+    const caps = store.getState().tv.capabilities || {};
+    const isPictureInfo = caps.supports_picture_info_macros !== false;
+    if (infoIcon) infoIcon.textContent = isPictureInfo ? '✱' : '☰';
+    if (infoLabel) infoLabel.textContent = isPictureInfo ? 'Info' : 'Menú';
+    if (infoBtn) {
+      infoBtn.setAttribute('aria-label', isPictureInfo ? 'Opciones asterisco' : 'Menú de opciones');
+    }
+  };
+
+  store.subscribe((_, slice) => {
+    if (slice === 'tv') syncCapabilities();
+  });
+  syncCapabilities();
+
   const sendKey = async (key) => {
     haptic(10);
     if (store.getState().recorder.active) {
@@ -225,7 +244,7 @@ export function initRemoteFeature({ transport, store, onRcaError }) {
     } else if (event.key === 'h' || event.key === 'H') {
       event.preventDefault();
       sendKey('Home');
-      showToast('Inicio Roku');
+      showToast('Inicio');
     }
   });
 }

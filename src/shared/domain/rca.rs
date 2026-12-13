@@ -7,6 +7,8 @@ use uuid::Uuid;
 pub enum DiagnosticLayer {
     Network,
     EcpProtocol,
+    FireTvLightning,
+    AdbProtocol,
     DomainGuard,
     Application,
     Storage,
@@ -38,6 +40,21 @@ pub enum RootCauseCode {
     StorageIoError,
     MacroNotFound,
     InvalidRequest,
+    #[serde(rename = "FIRETV_PIN_REQUIRED")]
+    FireTvPinRequired,
+    #[serde(rename = "FIRETV_PIN_INVALID")]
+    FireTvPinInvalid,
+    #[serde(rename = "FIRETV_USB_POWER_SUSPECTED")]
+    FireTvUsbPowerSuspected,
+    #[serde(rename = "FIRETV_ADB_UNAUTHORIZED")]
+    FireTvAdbUnauthorized,
+    #[serde(rename = "FIRETV_REQUEST_FAILED")]
+    FireTvRequestFailed,
+    #[serde(rename = "FIRETV_VOLUME_UNSUPPORTED")]
+    FireTvVolumeUnsupported,
+    #[serde(rename = "FIRETV_VEGA_OS_UNSUPPORTED")]
+    FireTvVegaOsUnsupported,
+    FeatureUnsupportedForDevice,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +68,8 @@ pub struct DiagnosticIncident {
     pub correlation_id: String,
     pub timestamp: String,
     pub timestamp_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_room: Option<String>,
 }
 
 impl DiagnosticIncident {
@@ -73,20 +92,34 @@ impl DiagnosticIncident {
             correlation_id: Uuid::new_v4().to_string(),
             timestamp: now.to_rfc3339(),
             timestamp_unix: now.timestamp(),
+            device_room: None,
         }
+    }
+
+    pub fn with_device_room(mut self, room: Option<String>) -> Self {
+        self.device_room = room;
+        self
     }
 
     pub fn http_status(&self) -> u16 {
         match self.code {
-            RootCauseCode::EcpPermissionLimited => 403,
-            RootCauseCode::Rfc1918SecurityReject => 403,
-            RootCauseCode::MacroGuardRokuHome => 409,
+            RootCauseCode::FireTvPinRequired => 401,
+            RootCauseCode::EcpPermissionLimited
+            | RootCauseCode::Rfc1918SecurityReject
+            | RootCauseCode::FireTvAdbUnauthorized => 403,
+            RootCauseCode::MacroGuardRokuHome
+            | RootCauseCode::FireTvVolumeUnsupported
+            | RootCauseCode::FeatureUnsupportedForDevice => 409,
+            RootCauseCode::FireTvVegaOsUnsupported => 422,
             RootCauseCode::InvalidRemoteKey
             | RootCauseCode::UnsupportedDeepLink
-            | RootCauseCode::InvalidRequest => 400,
+            | RootCauseCode::InvalidRequest
+            | RootCauseCode::FireTvPinInvalid => 400,
             RootCauseCode::DeviceNotFound | RootCauseCode::MacroNotFound => 404,
-            RootCauseCode::TvDeepSleepWowlan => 503,
-            RootCauseCode::EcpRequestFailed | RootCauseCode::EcpXmlParseError => 502,
+            RootCauseCode::TvDeepSleepWowlan | RootCauseCode::FireTvUsbPowerSuspected => 503,
+            RootCauseCode::EcpRequestFailed
+            | RootCauseCode::EcpXmlParseError
+            | RootCauseCode::FireTvRequestFailed => 502,
             RootCauseCode::StorageIoError => 500,
             RootCauseCode::DhcpIpDriftHealed
             | RootCauseCode::SsdpMulticastBlocked
@@ -258,6 +291,94 @@ impl DiagnosticIncident {
             remediation,
         )
     }
+
+    pub fn firetv_pin_required(evidence: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::FireTvPinRequired,
+            DiagnosticLayer::FireTvLightning,
+            DiagnosticSeverity::Error,
+            "El Fire TV Stick rechazó la petición en :8080 por falta de X-Client-Token o vinculación revocada.",
+            evidence,
+            "Abre ⚙ Configurar TV y pulsa 'Mostrar PIN en la TV' para vincular en 15 segundos.",
+        )
+    }
+
+    pub fn firetv_pin_invalid(evidence: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::FireTvPinInvalid,
+            DiagnosticLayer::FireTvLightning,
+            DiagnosticSeverity::Warning,
+            "El PIN de 4 dígitos ingresado es incorrecto o expiró en pantalla.",
+            evidence,
+            "Solicita un nuevo PIN en la TV y escríbelo antes de 60 segundos.",
+        )
+    }
+
+    pub fn firetv_usb_power_suspected(ip: &str, evidence: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::FireTvUsbPowerSuspected,
+            DiagnosticLayer::Network,
+            DiagnosticSeverity::Warning,
+            format!("El Fire TV Stick ({ip}) desapareció completamente del Wi-Fi justo después de apagar la TV."),
+            evidence,
+            "Conecta el cable de energía del Fire TV Stick a su adaptador de corriente de pared (AC), nunca al puerto USB de la TV, para poder encenderla por HDMI-CEC.",
+        )
+    }
+
+    pub fn firetv_adb_unauthorized(evidence: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::FireTvAdbUnauthorized,
+            DiagnosticLayer::AdbProtocol,
+            DiagnosticSeverity::Warning,
+            "Conexión TCP :5555 alcanzada, pero la clave RSA aún no ha sido autorizada en pantalla (o Depuración ADB está apagada).",
+            evidence,
+            "Mira la TV, marca [✓] Permitir siempre desde esta computadora y pulsa Aceptar.",
+        )
+    }
+
+    pub fn firetv_request_failed(endpoint: &str, detail: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::FireTvRequestFailed,
+            DiagnosticLayer::FireTvLightning,
+            DiagnosticSeverity::Error,
+            format!("Falló la comunicación Fire TV hacia {endpoint}."),
+            detail,
+            "Verifica que el Fire TV tenga corriente de pared (AC) y que ninguna app VPN activa en el Stick bloquee la red local (activa LAN Bypass / Split Tunneling).",
+        )
+    }
+
+    pub fn firetv_volume_unsupported(evidence: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::FireTvVolumeUnsupported,
+            DiagnosticLayer::DomainGuard,
+            DiagnosticSeverity::Info,
+            "Solicitud de volumen absoluto o en red no soportada para este Fire TV en TV offline.",
+            evidence,
+            "Usa los botones IR del control físico para los altavoces de la TV, o activa ADB + Audio CEC/Bluetooth si usas barra de sonido o bocina Bluetooth.",
+        )
+    }
+
+    pub fn firetv_vega_os_unsupported(evidence: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::FireTvVegaOsUnsupported,
+            DiagnosticLayer::FireTvLightning,
+            DiagnosticSeverity::Error,
+            "Se detectó un dispositivo Fire TV con Vega OS (no basado en Android / Fire OS 7–8).",
+            evidence,
+            "Este Hub soporta oficialmente modelos Fire TV con Fire OS 7 y Fire OS 8.",
+        )
+    }
+
+    pub fn feature_unsupported_for_device(feature: &str, device_kind: &str) -> Self {
+        Self::new(
+            RootCauseCode::FeatureUnsupportedForDevice,
+            DiagnosticLayer::DomainGuard,
+            DiagnosticSeverity::Warning,
+            format!("La función '{feature}' no está soportada en el dispositivo activo ({device_kind})."),
+            format!("Función '{feature}' exclusiva de otro tipo de TV."),
+            "Cambia el selector superior a tu Roku TV para usar esta función.",
+        )
+    }
 }
 
 #[derive(Debug, Error)]
@@ -292,6 +413,10 @@ mod tests {
         assert_eq!(json["layer"], "DomainGuard");
         assert_eq!(json["severity"], "warning");
         assert_eq!(inc.http_status(), 409);
+
+        let ftv_inc = DiagnosticIncident::firetv_pin_invalid("bad");
+        let ftv_json = serde_json::to_value(&ftv_inc).unwrap();
+        assert_eq!(ftv_json["code"], "FIRETV_PIN_INVALID");
     }
 
     #[test]
@@ -307,6 +432,38 @@ mod tests {
         assert_eq!(
             DiagnosticIncident::tv_deep_sleep_wowlan("aa:bb:cc:dd:ee:ff", "timeout").http_status(),
             503
+        );
+        assert_eq!(
+            DiagnosticIncident::firetv_pin_required("no token").http_status(),
+            401
+        );
+        assert_eq!(
+            DiagnosticIncident::firetv_pin_invalid("bad pin").http_status(),
+            400
+        );
+        assert_eq!(
+            DiagnosticIncident::firetv_usb_power_suspected("192.168.1.105", "lost").http_status(),
+            503
+        );
+        assert_eq!(
+            DiagnosticIncident::firetv_adb_unauthorized("pending").http_status(),
+            403
+        );
+        assert_eq!(
+            DiagnosticIncident::firetv_request_failed(":8080", "timeout").http_status(),
+            502
+        );
+        assert_eq!(
+            DiagnosticIncident::firetv_volume_unsupported("ir only").http_status(),
+            409
+        );
+        assert_eq!(
+            DiagnosticIncident::firetv_vega_os_unsupported("vega").http_status(),
+            422
+        );
+        assert_eq!(
+            DiagnosticIncident::feature_unsupported_for_device("atsc", "fire_tv").http_status(),
+            409
         );
     }
 }

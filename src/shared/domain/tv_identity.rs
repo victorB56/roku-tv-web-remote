@@ -235,11 +235,130 @@ impl PowerMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    RokuEcp,
+    FireTv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FireTvProtocolMode {
+    #[default]
+    LightningPin,
+    AdbOnly,
+    Hybrid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeCapability {
+    Absolute0To100,
+    RelativeStepsOnly,
+    UnsupportedIrOnly,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FireTvConfig {
+    #[serde(default)]
+    pub protocol_mode: FireTvProtocolMode,
+    #[serde(default)]
+    pub client_token: Option<String>,
+    #[serde(default)]
+    pub adb_enabled: bool,
+    #[serde(default)]
+    pub adb_authorized: bool,
+    #[serde(default)]
+    pub cec_volume_enabled: bool,
+    #[serde(default)]
+    pub wall_power_confirmed: bool,
+}
+
+impl FireTvConfig {
+    pub fn has_client_token(&self) -> bool {
+        self.client_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCapabilities {
+    pub supports_wake_on_wlan: bool,
+    pub supports_hdmi_cec_power: bool,
+    pub volume_mode: VolumeCapability,
+    pub supports_hdmi_inputs: bool,
+    pub supports_atsc_channels: bool,
+    pub supports_picture_info_macros: bool,
+    pub supports_key_hold: bool,
+    pub supports_global_search: bool,
+    pub supports_deep_links: bool,
+    pub requires_pairing_pin: bool,
+    pub supports_adb_telemetry: bool,
+}
+
+impl DeviceCapabilities {
+    pub fn for_roku() -> Self {
+        Self {
+            supports_wake_on_wlan: true,
+            supports_hdmi_cec_power: false,
+            volume_mode: VolumeCapability::Absolute0To100,
+            supports_hdmi_inputs: true,
+            supports_atsc_channels: true,
+            supports_picture_info_macros: true,
+            supports_key_hold: true,
+            supports_global_search: true,
+            supports_deep_links: true,
+            requires_pairing_pin: false,
+            supports_adb_telemetry: false,
+        }
+    }
+
+    pub fn for_fire_tv(cfg: Option<&FireTvConfig>) -> Self {
+        let adb_enabled = cfg.is_some_and(|c| c.adb_enabled);
+        let adb_authorized = cfg.is_some_and(|c| c.adb_authorized);
+        let cec_volume = cfg.is_some_and(|c| c.cec_volume_enabled);
+        let volume_mode = if adb_enabled && cec_volume {
+            VolumeCapability::RelativeStepsOnly
+        } else {
+            VolumeCapability::UnsupportedIrOnly
+        };
+        let requires_pairing_pin = match cfg {
+            Some(c) if c.protocol_mode == FireTvProtocolMode::AdbOnly => false,
+            Some(c) => !c.has_client_token(),
+            None => true,
+        };
+        Self {
+            supports_wake_on_wlan: false,
+            supports_hdmi_cec_power: true,
+            volume_mode,
+            supports_hdmi_inputs: false,
+            supports_atsc_channels: false,
+            supports_picture_info_macros: false,
+            supports_key_hold: true,
+            supports_global_search: false,
+            supports_deep_links: true,
+            requires_pairing_pin,
+            supports_adb_telemetry: adb_enabled && adb_authorized,
+        }
+    }
+
+    pub fn for_device(kind: DeviceKind, firetv_config: Option<&FireTvConfig>) -> Self {
+        match kind {
+            DeviceKind::RokuEcp => Self::for_roku(),
+            DeviceKind::FireTv => Self::for_fire_tv(firetv_config),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscoveryMethod {
     CachedIp,
     SsdpMulticast,
+    SsdpDial,
     ArpTable,
     SubnetScan,
     EnvConfigured,
@@ -263,6 +382,7 @@ pub struct DeviceInfo {
     pub network_name: Option<String>,
 }
 
+/// Legacy v1 persisted single-device schema (`data/device.json`), retained for automatic v1 -> v2 migration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedDevice {
     pub ip: String,
@@ -274,6 +394,124 @@ pub struct PersistedDevice {
     pub room: Option<String>,
     pub last_discovery_method: DiscoveryMethod,
     pub updated_at: String,
+}
+
+pub const DEVICES_SCHEMA_VERSION: u32 = 2;
+
+/// Multi-TV v2 persisted device entry (`data/devices.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedDeviceEntry {
+    pub id: String,
+    pub kind: DeviceKind,
+    pub ip: String,
+    #[serde(default)]
+    pub mac: Option<String>,
+    #[serde(default)]
+    pub serial: Option<String>,
+    #[serde(default)]
+    pub friendly_name: Option<String>,
+    #[serde(default)]
+    pub model_name: Option<String>,
+    #[serde(default)]
+    pub room: Option<String>,
+    #[serde(default)]
+    pub firetv_config: Option<FireTvConfig>,
+    #[serde(default)]
+    pub favorites: Vec<String>,
+    #[serde(default)]
+    pub hidden_apps: Vec<String>,
+    pub last_discovery_method: DiscoveryMethod,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedDevicesFile {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub active_device_id: Option<String>,
+    #[serde(default)]
+    pub devices: Vec<PersistedDeviceEntry>,
+}
+
+impl PersistedDevicesFile {
+    #[allow(dead_code)]
+    pub fn empty() -> Self {
+        Self {
+            schema_version: DEVICES_SCHEMA_VERSION,
+            active_device_id: None,
+            devices: Vec::new(),
+        }
+    }
+
+    pub fn from_v1(
+        v1: PersistedDevice,
+        favorites: Vec<String>,
+        hidden_apps: Vec<String>,
+    ) -> Self {
+        let id = slugify_device_id(DeviceKind::RokuEcp, v1.room.as_deref(), "principal");
+        let entry = PersistedDeviceEntry {
+            id: id.clone(),
+            kind: DeviceKind::RokuEcp,
+            ip: v1.ip,
+            mac: v1.mac,
+            serial: v1.serial,
+            friendly_name: v1.friendly_name,
+            model_name: v1.model_name,
+            room: v1.room,
+            firetv_config: None,
+            favorites,
+            hidden_apps,
+            last_discovery_method: v1.last_discovery_method,
+            updated_at: v1.updated_at,
+        };
+        Self {
+            schema_version: DEVICES_SCHEMA_VERSION,
+            active_device_id: Some(id),
+            devices: vec![entry],
+        }
+    }
+}
+
+/// Generates a stable lowercase slug ID like `"roku-recamara-principal"` or `"firetv-sala"`.
+pub fn slugify_device_id(kind: DeviceKind, room: Option<&str>, fallback_suffix: &str) -> String {
+    let prefix = match kind {
+        DeviceKind::RokuEcp => "roku",
+        DeviceKind::FireTv => "firetv",
+    };
+    let raw_suffix = room
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_suffix);
+
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw_suffix.chars() {
+        let mapped = match ch.to_ascii_lowercase() {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            c if c.is_ascii_alphanumeric() => c,
+            _ => '-',
+        };
+        if mapped == '-' {
+            if !slug.is_empty() && !prev_dash {
+                slug.push('-');
+                prev_dash = true;
+            }
+        } else {
+            slug.push(mapped);
+            prev_dash = false;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        format!("{prefix}-{fallback_suffix}")
+    } else {
+        format!("{prefix}-{trimmed}")
+    }
 }
 
 #[cfg(test)]
@@ -363,5 +601,67 @@ mod tests {
         }"#;
         let parsed_room: PersistedDevice = serde_json::from_str(with_room).unwrap();
         assert_eq!(parsed_room.room.as_deref(), Some("Recámara principal"));
+    }
+
+    #[test]
+    fn device_capabilities_reflect_roku_and_firetv_modes() {
+        let roku = DeviceCapabilities::for_device(DeviceKind::RokuEcp, None);
+        assert_eq!(roku.volume_mode, VolumeCapability::Absolute0To100);
+        assert!(roku.supports_wake_on_wlan);
+        assert!(!roku.supports_hdmi_cec_power);
+        assert!(roku.supports_hdmi_inputs);
+        assert!(roku.supports_atsc_channels);
+        assert!(roku.supports_picture_info_macros);
+        assert!(!roku.requires_pairing_pin);
+
+        let ftv_unpaired = DeviceCapabilities::for_device(DeviceKind::FireTv, None);
+        assert_eq!(ftv_unpaired.volume_mode, VolumeCapability::UnsupportedIrOnly);
+        assert!(ftv_unpaired.supports_hdmi_cec_power);
+        assert!(!ftv_unpaired.supports_hdmi_inputs);
+        assert!(ftv_unpaired.requires_pairing_pin);
+        assert!(!ftv_unpaired.supports_adb_telemetry);
+
+        let ftv_hybrid = DeviceCapabilities::for_device(
+            DeviceKind::FireTv,
+            Some(&FireTvConfig {
+                protocol_mode: FireTvProtocolMode::Hybrid,
+                client_token: Some("TOKEN123".to_string()),
+                adb_enabled: true,
+                adb_authorized: true,
+                cec_volume_enabled: true,
+                wall_power_confirmed: true,
+            }),
+        );
+        assert_eq!(ftv_hybrid.volume_mode, VolumeCapability::RelativeStepsOnly);
+        assert!(!ftv_hybrid.requires_pairing_pin);
+        assert!(ftv_hybrid.supports_adb_telemetry);
+    }
+
+    #[test]
+    fn persisted_devices_file_migrates_from_v1_with_slug_id() {
+        let v1 = PersistedDevice {
+            ip: "192.168.1.100".to_string(),
+            mac: Some("aa:bb:cc:dd:ee:01".to_string()),
+            serial: Some("SERIAL01".to_string()),
+            friendly_name: Some("Hisense Roku".to_string()),
+            model_name: Some("40H4+".to_string()),
+            room: Some("Recámara principal".to_string()),
+            last_discovery_method: DiscoveryMethod::ManualSetup,
+            updated_at: "2026-12-13T06:00:00Z".to_string(),
+        };
+        let v2 = PersistedDevicesFile::from_v1(
+            v1,
+            vec!["837".to_string(), "12".to_string()],
+            vec!["999".to_string()],
+        );
+        assert_eq!(v2.schema_version, DEVICES_SCHEMA_VERSION);
+        assert_eq!(
+            v2.active_device_id.as_deref(),
+            Some("roku-recamara-principal")
+        );
+        assert_eq!(v2.devices.len(), 1);
+        assert_eq!(v2.devices[0].kind, DeviceKind::RokuEcp);
+        assert_eq!(v2.devices[0].favorites, vec!["837", "12"]);
+        assert_eq!(v2.devices[0].hidden_apps, vec!["999"]);
     }
 }

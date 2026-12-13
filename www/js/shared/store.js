@@ -1,4 +1,32 @@
 /**
+ * Safe default capabilities (Roku TV ECP) used before the first SSE `state` arrives.
+ */
+export const DEFAULT_ROKU_CAPABILITIES = Object.freeze({
+  supports_wake_on_wlan: true,
+  supports_hdmi_cec_power: false,
+  volume_mode: 'absolute_0_to_100',
+  supports_hdmi_inputs: true,
+  supports_atsc_channels: true,
+  supports_picture_info_macros: true,
+  supports_key_hold: true,
+  supports_global_search: true,
+  supports_deep_links: true,
+  requires_pairing_pin: false,
+  supports_adb_telemetry: false,
+});
+
+/**
+ * Normalizes backend `volume_mode` across serde snake_case variants
+ * (`absolute_0_to_100` / `absolute0_to100`, `relative_steps_only`, `unsupported_ir_only`).
+ */
+export function normalizeVolumeMode(mode) {
+  const m = String(mode || '').toLowerCase();
+  if (m === 'relative_steps_only' || m === 'relative_cec_bt') return 'relative_steps_only';
+  if (m === 'unsupported_ir_only' || m === 'ir_only') return 'unsupported_ir_only';
+  return 'absolute_0_to_100';
+}
+
+/**
  * Reactive State Store fed by SSE (`/api/events`) and optimistic UI updates.
  */
 export class Store {
@@ -8,6 +36,8 @@ export class Store {
   constructor() {
     this.#state = {
       sseConnected: false,
+      devices: [],
+      active_device_id: null,
       tv: {
         online: false,
         power_mode: 'Unknown',
@@ -15,6 +45,8 @@ export class Store {
         tv_ip: '',
         tv_name: '40" Hisense Roku TV',
         tv_location: 'Cuarto de estar',
+        device_kind: 'roku_ecp',
+        capabilities: { ...DEFAULT_ROKU_CAPABILITIES },
         active_app: null,
         active_channel: null,
         rtt_ms: null,
@@ -23,6 +55,7 @@ export class Store {
         volume: 20,
         muted: false,
         available: false,
+        mode: 'absolute',
       },
       timer: {
         active: false,
@@ -76,10 +109,67 @@ export class Store {
   }
 
   patchTv(partial) {
+    if (!partial) return;
+    const nextTv = { ...this.#state.tv, ...partial };
+    if (partial.capabilities && typeof partial.capabilities === 'object') {
+      nextTv.capabilities = {
+        ...DEFAULT_ROKU_CAPABILITIES,
+        ...partial.capabilities,
+      };
+    }
+    const nextActiveId =
+      partial.active_device_id !== undefined
+        ? partial.active_device_id
+        : this.#state.active_device_id;
+
     this.#state = {
       ...this.#state,
-      tv: { ...this.#state.tv, ...partial },
+      active_device_id: nextActiveId,
+      tv: nextTv,
     };
+    this.#emit('tv');
+  }
+
+  setDevices(devicesOrPayload, explicitActiveId = undefined) {
+    let devices = this.#state.devices;
+    let activeId = this.#state.active_device_id;
+
+    if (Array.isArray(devicesOrPayload)) {
+      devices = devicesOrPayload;
+      if (explicitActiveId !== undefined) {
+        activeId = explicitActiveId;
+      }
+    } else if (devicesOrPayload && typeof devicesOrPayload === 'object') {
+      if (Array.isArray(devicesOrPayload.devices)) {
+        devices = devicesOrPayload.devices;
+      }
+      if (devicesOrPayload.active_device_id !== undefined) {
+        activeId = devicesOrPayload.active_device_id;
+      }
+    }
+
+    const activeDevice = devices.find((d) => d.id === activeId) || devices[0] || null;
+    let nextTv = this.#state.tv;
+    if (activeDevice) {
+      nextTv = {
+        ...nextTv,
+        tv_ip: activeDevice.ip || nextTv.tv_ip,
+        tv_name: activeDevice.friendly_name || nextTv.tv_name,
+        tv_location: activeDevice.room || nextTv.tv_location,
+        device_kind: activeDevice.kind || nextTv.device_kind,
+        capabilities: activeDevice.capabilities
+          ? { ...DEFAULT_ROKU_CAPABILITIES, ...activeDevice.capabilities }
+          : nextTv.capabilities,
+      };
+    }
+
+    this.#state = {
+      ...this.#state,
+      devices,
+      active_device_id: activeId ?? activeDevice?.id ?? null,
+      tv: nextTv,
+    };
+    this.#emit('devices');
     this.#emit('tv');
   }
 

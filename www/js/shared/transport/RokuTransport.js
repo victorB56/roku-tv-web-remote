@@ -24,12 +24,18 @@ export class RcaError extends Error {
  * without changing any UI slice.
  */
 export class RokuTransport {
-  // 1. Discovery & Setup
+  // 1. Discovery, Multi-TV Devices & Setup
   async getLanInfo() { throw new Error('Not implemented: getLanInfo'); }
   async discover() { throw new Error('Not implemented: discover'); }
   async getSetupStatus() { throw new Error('Not implemented: getSetupStatus'); }
   async scanSetup(_manualIp) { throw new Error('Not implemented: scanSetup'); }
   async saveSetup(_payload) { throw new Error('Not implemented: saveSetup'); }
+  async getDevices() { throw new Error('Not implemented: getDevices'); }
+  async activateDevice(_id) { throw new Error('Not implemented: activateDevice'); }
+  async deleteDevice(_id) { throw new Error('Not implemented: deleteDevice'); }
+  async fireTvDisplayPin(_ip, _friendlyName) { throw new Error('Not implemented: fireTvDisplayPin'); }
+  async fireTvVerifyPin(_ip, _pin, _deviceId) { throw new Error('Not implemented: fireTvVerifyPin'); }
+  async fireTvConnectAdb(_ip, _deviceId) { throw new Error('Not implemented: fireTvConnectAdb'); }
 
   // 2. Power
   async setPower(_action) { throw new Error('Not implemented: setPower'); }

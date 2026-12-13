@@ -59,6 +59,9 @@ function parseStepsInput(raw, fallbackDelay = 350) {
  * Macros (*) & 24/7 Sleep Timer slice.
  */
 export function initMacrosTimersFeature({ transport, store, onRcaError, switchTab }) {
+  const macrosCardTitle = document.getElementById('macros-card-title');
+  const sleepTimerDesc = document.getElementById('sleep-timer-desc');
+  const liveCalInfoBtn = document.getElementById('live-cal-info-btn');
   const macrosList = document.getElementById('macros-list');
   const btnAbort = document.getElementById('btn-macro-abort');
   const btnRecordNew = document.getElementById('btn-macros-record');
@@ -135,11 +138,15 @@ export function initMacrosTimersFeature({ transport, store, onRcaError, switchTa
     if (btnRecSave) btnRecSave.disabled = steps.length === 0;
   };
 
+  const supportsPictureMacros = () =>
+    store.getState().tv.capabilities?.supports_picture_info_macros !== false;
+
   const openMacroModal = (macro = null, overrideSteps = null) => {
+    const canUseInfoMacros = supportsPictureMacros();
     const stepsToUse = overrideSteps ?? macro?.steps ?? null;
     const usesInfo = Array.isArray(stepsToUse)
-      ? stepsToUse.some((s) => String(s.key).toLowerCase() === 'info')
-      : Boolean(macro?.uses_info_key ?? true);
+      ? canUseInfoMacros && stepsToUse.some((s) => String(s.key).toLowerCase() === 'info')
+      : canUseInfoMacros && Boolean(macro?.uses_info_key ?? true);
 
     if (macro) {
       if (dialogTitle) dialogTitle.textContent = `Calibrar: ${macro.name}`;
@@ -157,7 +164,9 @@ export function initMacrosTimersFeature({ transport, store, onRcaError, switchTa
       if (inputSteps) {
         inputSteps.value = overrideSteps
           ? serializeStepsInput(overrideSteps)
-          : 'Info:850, Selectx2:550, Upx4:350, Select:550, Backx2:350';
+          : canUseInfoMacros
+            ? 'Info:850, Selectx2:550, Upx4:350, Select:550, Backx2:350'
+            : 'Home:500, Down:350, Select:550';
       }
       if (inputDelay) inputDelay.value = '350';
       if (inputUsesInfo) inputUsesInfo.checked = usesInfo;
@@ -215,23 +224,49 @@ export function initMacrosTimersFeature({ transport, store, onRcaError, switchTa
   const renderMacros = () => {
     if (!macrosList) return;
     const { items, running_macro_id, loaded } = store.getState().macros;
+    const caps = store.getState().tv.capabilities || {};
+    const canPictureMacros = caps.supports_picture_info_macros !== false;
+    const isCecPower = Boolean(caps.supports_hdmi_cec_power);
     const isHome = Boolean(store.getState().tv.active_app?.is_home);
 
+    if (sleepTimerDesc) {
+      sleepTimerDesc.textContent = isCecPower
+        ? 'Corre en el servidor Rust (independiente por habitación): envía reposo / HDMI-CEC Standby al finalizar.'
+        : 'Corre en el servidor Rust (independiente por habitación): apaga la TV puntualmente con PowerOff discreto.';
+    }
+    if (macrosCardTitle) {
+      macrosCardTitle.textContent = canPictureMacros
+        ? 'Macros de Imagen y Brillo (✱)'
+        : 'Macros de Navegación';
+    }
+    if (liveCalInfoBtn) {
+      liveCalInfoBtn.textContent = canPictureMacros ? '✱ Info' : '☰ Menú';
+    }
+    if (btnReset) {
+      btnReset.hidden = !canPictureMacros;
+    }
     if (homeGuardNotice) {
-      homeGuardNotice.hidden = !isHome;
+      homeGuardNotice.hidden = !canPictureMacros || !isHome;
     }
     if (btnAbort) {
       btnAbort.hidden = !running_macro_id;
     }
 
     if (!loaded) return;
-    if (!items.length) {
-      macrosList.innerHTML = '<p class="helper-text">No hay macros configuradas todavía.</p>';
+
+    const visibleItems = canPictureMacros
+      ? items
+      : items.filter((m) => !m.uses_info_key && m.target_kind !== 'roku_ecp');
+
+    if (!visibleItems.length) {
+      macrosList.innerHTML = canPictureMacros
+        ? '<p class="helper-text">No hay macros configuradas todavía.</p>'
+        : '<p class="helper-text">Las macros de brillo ✱ son exclusivas de Roku TV. Puedes crear macros de navegación personalizadas con "+ Nueva" o "⏺ Grabar".</p>';
       return;
     }
 
     macrosList.replaceChildren();
-    for (const macro of items) {
+    for (const macro of visibleItems) {
       const row = document.createElement('div');
       row.className = 'macro-row';
 

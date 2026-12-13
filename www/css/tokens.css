@@ -58,6 +58,22 @@
   --ease-std: 200ms cubic-bezier(0.2, 0, 0, 1);
 }
 
+/* Amazon Fire TV Remote Palette (Obsidian Charcoal + Signature Fire Orange/Amber) */
+html[data-device-theme="firetv"] {
+  --bg-surface: #0e0c0a;
+  --bg-elevated: #171411;
+  --bg-interactive: #231e19;
+  --bg-interactive-hover: #2e2720;
+
+  --border-subtle: rgba(255, 168, 76, 0.12);
+  --border-strong: rgba(255, 153, 0, 0.28);
+
+  --accent: #ff8c00;
+  --accent-bright: #ffb340;
+  --accent-dim: rgba(255, 140, 0, 0.18);
+  --accent-glow: rgba(255, 140, 0, 0.42);
+}
+
 *,
 *::before,
 *::after {

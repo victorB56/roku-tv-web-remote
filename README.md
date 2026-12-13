@@ -1,14 +1,24 @@
-# Roku TV Web Remote (`roku-web`)
+# Multi-TV Web Remote Hub (`roku-web`)
 
-Control remoto web **ultraligero, instantáneo y sin dependencias externas** para **Roku TV** en red local, construido en **Rust (`axum 0.8` + `tokio`)** bajo **Vertical Slice Architecture (VSA)** y **RCA (*Rust Clean Architecture* + *Root Cause Analysis*)**, con interfaz **Dark OLED PWA** (*Mobile-First* + *Cockpit* de escritorio).
+Control remoto web **ultraligero, instantáneo y 100% local** para **Roku TV** y **Amazon Fire TV Stick** en tu red Wi-Fi, construido en **Rust (`axum 0.8` + `tokio`)** bajo **Vertical Slice Architecture (VSA)** y **RCA (*Rust Clean Architecture* + *Root Cause Analysis*)**, con interfaz **Dark OLED PWA** adaptativa (*Mobile-First* + *Cockpit* de escritorio).
 
 ---
 
 ## Características Principales
 
-- **Setup Inicial + Selección de Habitación (`⚙`):**
-  - En el primer arranque detecta automáticamente si aún no hay TV configurada y abre el asistente.
-  - Escanea la red local (**SSDP `:1900` + ARP + barrido `/24:8060`**) o permite ingresar IP manual, valida en vivo que ECP esté en modo `permissive` y te deja elegir o escribir la habitación (*Sala*, *Cuarto de estar*, *Recámara*, etc.).
+- **Hub Multi-TV (Roku TV + Amazon Fire TV Stick):**
+  - Controla varias televisiones y Fire TV Sticks por habitación desde una sola app web.
+  - **Tema de color adaptativo:** la interfaz cambia automáticamente a **Morado** en Roku TV y **Naranja/Ámbar** en Fire TV Stick.
+  - **Barra de cambio rápido en 1 toque:** alterna entre habitaciones (`Recámara · Roku`, `Sala · Fire TV`, `＋ TV`) al instante sin abrir menús.
+- **Asistente de Configuración Inicial en 3 Pasos (`＋ TV` / `⚙`):**
+  - **Paso 1 (`Elegir TV`):** escaneo automático de tu Wi-Fi (**SSDP `:1900` + ARP + ECP `:8060` + DIAL `:8009`**) con tarjetas listas para tocar; la IP manual queda oculta en un desplegable.
+  - **Paso 2 (`Habitación` y PIN):** 6 botones grandes de habitación (*Sala*, *Recámara*, *Cuarto de estar*, *Recámara principal*, *Comedor*, *Estudio*) o nombre libre. En **Fire TV Stick**, el PIN de 4 dígitos aparece automáticamente en la TV y se verifica al teclear el cuarto dígito. IP, MAC y ADB se ocultan en *Opciones avanzadas*.
+  - **Paso 3 (`¡Listo!`):** confirmación directa con acceso a **`＋ Agregar otra TV`** o **`🎮 Ir a mi control`**.
+- **Soporte Nativo Fire TV Stick (`Lightning :8009/:8080` + ADB Puro en Rust `:5555`):**
+  - Descubrimiento DIAL (`:8009`), vinculación segura por PIN en pantalla (`HTTPS :8080`), lista de apps con íconos locales (`appsV2` / `tvIconArt`), navegación D-Pad, búsqueda y teclado.
+  - **ADB opcional 100% en Rust (`TCP :5555` con llave RSA-2048 local):** sin instalar `adb` externo; permite telemetría en vivo y control de volumen en barras de sonido HDMI-CEC o bocinas Bluetooth.
+- **Dictado por Voz Local (Web Speech API):**
+  - Usa el micrófono del navegador en español para dictar búsquedas y enviarlas directo a Roku TV o Fire TV sin depender de APIs en la nube.
 - **Encendido y Apagado Discreto (*Smart Wake* WoWLAN):**
   - Nunca usa `Power` toggle: envía `PowerOn` y `PowerOff` discretos (con diálogo de confirmación anti-accidentes).
   - Despierta la TV desde reposo profundo enviando ráfagas **Magic Packet UDP (`:9` y `:7`)** a la MAC Wi-Fi y sondeando `/query/device-info`.
@@ -48,7 +58,7 @@ flowchart TB
     subgraph Core["Núcleo RCA en src/shared/"]
         Ports["Ports (Traits async: EcpGateway, LanDiscoveryPort, WolPort, StoragePort, DiagnosticsPort)"]
         Domain["Domain puro (RFC-1918 Guard, RemoteKey, VolumePlan, HomeScreenGuard, RootCauseCode)"]
-        Infra["Infra (reqwest HTTP/1.1 + roxmltree, socket2 SSDP/WoL, FileStorage atómico)"]
+        Infra["Infra (Roku ECP + Fire TV Lightning/ADB puro Rust, SSDP/DIAL/WoL, FileStorage atómico)"]
         Ports --> Domain
         Infra -.-> Ports
     end
@@ -66,20 +76,26 @@ flowchart TB
 │   ├── shared/
 │   │   ├── domain/            # Lógica pura de dominio y taxonomía RCA
 │   │   ├── ports/             # Traits desacoplados
-│   │   └── infra/             # Adaptadores HTTP ECP, SSDP/ARP, WoL, disco y bitácora RCA
+│   │   └── infra/             # Adaptadores Roku ECP, Fire TV Lightning/ADB, SSDP/DIAL/ARP, WoL, disco y RCA
 │   └── features/              # 8 rebanadas verticales autónomas (axum 0.8)
 └── www/                       # Frontend Vanilla ES2022 Modules + PWA (manifest + sw.js + PNG icons)
 ```
 
 ---
 
-## Requisito en tu Roku TV
+## Requisitos en tus Dispositivos
 
+### Roku TV
 Para que el control completo (incluyendo volumen y teclas remotas) funcione sin `HTTP 403`:
 
 1. En tu Roku TV ve a **Configuración → Sistema → Configuración avanzada del sistema → Control por aplicaciones móviles**.
 2. Selecciona **Permisivo** (o *Habilitado*).
 3. *(Opcional para Wake-on-WLAN)* En **Sistema → Energía → Inicio rápido del televisor**, actívalo si deseas encenderla por red desde reposo.
+
+### Amazon Fire TV Stick
+1. Asegúrate de estar en la misma red Wi-Fi (el emparejamiento usa el PIN de 4 dígitos en pantalla, sin cuentas ni APIs externas).
+2. **Consejo de encendido:** conecta el Fire TV Stick al **enchufe de pared** (no al USB de la TV) para poder despertarlo por red.
+3. *(Opcional — solo si quieres volumen por Bluetooth/HDMI-CEC o telemetría ADB)*: activa **Configuración → Mi Fire TV → Opciones para desarrolladores → Depuración ADB** y acepta la huella RSA en pantalla la primera vez.
 
 ---
 
@@ -112,7 +128,7 @@ cargo run --target x86_64-pc-windows-gnullvm
 - **En la misma PC:** `http://127.0.0.1:8090` (instalable como PWA desde Chrome/Edge).
 - **Desde celulares en tu Wi-Fi:** abre la URL LAN mostrada en consola (o escanea el botón **QR** en la esquina superior derecha).
 
-> **Seguridad de Red:** El servidor valida estrictamente que toda IP destino pertenezca a rangos privados **RFC-1918** (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Todos los datos locales de tu TV (`data/device.json`, iconos y macros) permanecen excluidos de Git mediante `.gitignore`.
+> **Seguridad de Red:** El servidor valida estrictamente que toda IP destino pertenezca a rangos privados **RFC-1918** (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Todos los datos locales de tus dispositivos (`data/devices.json`, tokens PIN, llaves RSA ADB, iconos y macros) permanecen excluidos de Git mediante `.gitignore`.
 
 ---
 

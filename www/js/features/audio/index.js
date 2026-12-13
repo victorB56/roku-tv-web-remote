@@ -1,14 +1,21 @@
-import { haptic, showToast } from '../../shared/store.js';
+import { haptic, showToast, normalizeVolumeMode } from '../../shared/store.js';
 
 /**
- * Audio slice:
- * - Live 0-100% readout fed by SSE `audio` events + initial `/api/audio`
- * - Interactive volume slider showing live Δ delta hint while dragging, firing `/api/volume/target` on release
- * - Quick step buttons (-5, -1, +1, +5) -> `/api/volume/step`
- * - Mute button (audio card + Now-Playing bar) -> `/api/volume/mute`
- * - Volume target presets (Night 10%, Diario 22%, Cine 38%)
+ * Audio slice (Capability-driven):
+ * - `absolute_0_to_100`: Live 0-100% readout, slider with Δ hint, steps (-5/-1/+1/+5), presets, mute
+ * - `relative_steps_only`: Vol −, Mute, Vol + buttons labeled `Bluetooth / HDMI-CEC`
+ * - `unsupported_ir_only`: Honest IR card with quick link to enable ADB CEC/Bluetooth
  */
-export function initAudioFeature({ transport, store, onRcaError }) {
+export function initAudioFeature({ transport, store, onRcaError, onOpenAdbSetup }) {
+  const cardTitleEl = document.getElementById('audio-card-title');
+  const readoutBox = document.getElementById('audio-readout-box');
+  const modeBadge = document.getElementById('audio-mode-badge');
+  const absoluteView = document.getElementById('audio-absolute-view');
+  const relativeView = document.getElementById('audio-relative-view');
+  const irView = document.getElementById('audio-ir-view');
+  const btnEnableAdb = document.getElementById('btn-audio-enable-adb');
+  const btnRelMute = document.getElementById('btn-audio-rel-mute');
+
   const valueEl = document.getElementById('audio-volume-value');
   const deltaEl = document.getElementById('audio-delta-hint');
   const sliderEl = document.getElementById('audio-volume-slider');
@@ -19,8 +26,34 @@ export function initAudioFeature({ transport, store, onRcaError }) {
 
   let isDragging = false;
 
+  const getVolumeMode = () => {
+    const caps = store.getState().tv.capabilities;
+    return normalizeVolumeMode(caps?.volume_mode);
+  };
+
   const render = () => {
     const { volume, muted, available } = store.getState().audio;
+    const mode = getVolumeMode();
+    const isAbsolute = mode === 'absolute_0_to_100';
+    const isRelative = mode === 'relative_steps_only';
+    const isIrOnly = mode === 'unsupported_ir_only';
+
+    if (absoluteView) absoluteView.hidden = !isAbsolute;
+    if (relativeView) relativeView.hidden = !isRelative;
+    if (irView) irView.hidden = !isIrOnly;
+    if (readoutBox) readoutBox.hidden = !isAbsolute;
+    if (modeBadge) {
+      modeBadge.hidden = !isRelative;
+      if (isRelative) modeBadge.textContent = 'Bluetooth / HDMI-CEC';
+    }
+    if (cardTitleEl) {
+      cardTitleEl.textContent = isAbsolute
+        ? 'Volumen en vivo'
+        : isRelative
+          ? 'Volumen (Pasos)'
+          : 'Volumen';
+    }
+
     const displayVol = Number.isFinite(volume) ? volume : 0;
 
     if (valueEl) {
@@ -32,18 +65,29 @@ export function initAudioFeature({ transport, store, onRcaError }) {
     if (muteBtn) {
       muteBtn.setAttribute('aria-pressed', String(Boolean(muted)));
     }
+    if (btnRelMute) {
+      btnRelMute.setAttribute('aria-pressed', String(Boolean(muted)));
+    }
     if (muteIcon) {
       muteIcon.textContent = muted || displayVol === 0 ? '🔇' : displayVol < 35 ? '🔉' : '🔊';
     }
     if (npVolPill) {
-      npVolPill.textContent = available
-        ? `${muted ? '🔇' : '🔊'} ${displayVol}%`
-        : '🔊 --%';
+      npVolPill.hidden = isIrOnly;
+      if (isAbsolute) {
+        npVolPill.textContent = available
+          ? `${muted ? '🔇' : '🔊'} ${displayVol}%`
+          : '🔊 --%';
+      } else if (isRelative) {
+        npVolPill.textContent = muted ? '🔇 CEC/BT' : '🔊 CEC/BT';
+      }
+    }
+    if (npMuteBtn) {
+      npMuteBtn.hidden = isIrOnly;
     }
   };
 
   store.subscribe((_, slice) => {
-    if (slice === 'audio') render();
+    if (slice === 'audio' || slice === 'tv') render();
   });
 
   // Slider drag -> show Δ delta hint; release -> POST /api/volume/target
@@ -95,9 +139,11 @@ export function initAudioFeature({ transport, store, onRcaError }) {
           store.recordKey(volKey);
         }
       }
-      const cur = store.getState().audio.volume;
-      const optimistic = Math.max(0, Math.min(100, cur + delta));
-      store.patchAudio({ volume: optimistic, muted: false, available: true });
+      if (getVolumeMode() === 'absolute_0_to_100') {
+        const cur = store.getState().audio.volume;
+        const optimistic = Math.max(0, Math.min(100, cur + delta));
+        store.patchAudio({ volume: optimistic, muted: false, available: true });
+      }
 
       try {
         const res = await transport.volumeStep(delta);
@@ -153,7 +199,13 @@ export function initAudioFeature({ transport, store, onRcaError }) {
   };
 
   muteBtn?.addEventListener('click', toggleMute);
+  btnRelMute?.addEventListener('click', toggleMute);
   npMuteBtn?.addEventListener('click', toggleMute);
+
+  btnEnableAdb?.addEventListener('click', () => {
+    haptic(10);
+    onOpenAdbSetup?.();
+  });
 
   render();
 
@@ -166,6 +218,7 @@ export function initAudioFeature({ transport, store, onRcaError }) {
             volume: Number(data.volume ?? 0),
             muted: Boolean(data.muted),
             available: data.available !== false,
+            mode: data.mode || store.getState().audio.mode,
           });
         }
       } catch {

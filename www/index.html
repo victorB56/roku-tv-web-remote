@@ -8,8 +8,8 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="description" content="Control remoto web 24/7 para Hisense Roku TV 40H4+">
-  <title>Roku TV — Cuarto de estar</title>
+  <meta name="description" content="Hub Multi-TV 24/7 para Roku TV y Amazon Fire TV Stick">
+  <title>Control Multi-TV — Hub LAN</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
   <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
@@ -21,11 +21,30 @@
   <div class="app-shell">
     <!-- Top Header Bar -->
     <header class="top-bar" role="banner">
-      <div class="top-bar__brand">
-        <span class="status-dot" id="tv-status-dot" data-state="connecting" aria-hidden="true"></span>
-        <div class="top-bar__titles">
-          <h1 class="top-bar__title" id="tv-name">40&quot; Hisense Roku TV</h1>
-          <p class="top-bar__subtitle" id="tv-subtitle">Conectando con la TV…</p>
+      <div class="top-bar__brand device-switcher" id="device-switcher">
+        <button
+          type="button"
+          class="device-switcher__pill"
+          id="btn-device-switcher"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="device-switcher-menu"
+          title="Cambiar de TV o habitación"
+        >
+          <span class="status-dot" id="tv-status-dot" data-state="connecting" aria-hidden="true"></span>
+          <div class="top-bar__titles">
+            <h1 class="top-bar__title" id="tv-name">40&quot; Hisense Roku TV</h1>
+            <p class="top-bar__subtitle" id="tv-subtitle">Conectando con la TV…</p>
+          </div>
+          <span class="device-switcher__caret" aria-hidden="true">▾</span>
+        </button>
+
+        <div class="device-switcher__menu" id="device-switcher-menu" role="listbox" aria-label="Televisores configurados" hidden>
+          <div class="device-switcher__list" id="device-switcher-list"></div>
+          <div class="device-switcher__divider"></div>
+          <button type="button" class="device-switcher__add" id="btn-switcher-add-tv">
+            <span aria-hidden="true">＋</span> Vincular otra TV
+          </button>
         </div>
       </div>
 
@@ -57,6 +76,9 @@
         </button>
       </div>
     </header>
+
+    <!-- 1-Tap Quick Control Switcher Bar (Roku ↔ Fire TV) -->
+    <nav class="quick-device-bar" id="quick-device-bar" aria-label="Cambiar entre controles de TV"></nav>
 
     <!-- RCA Guided Alert Banner (403 Permissive / Deep Sleep / HomeScreenGuard / DHCP) -->
     <section class="rca-banner" id="rca-banner" role="alert" aria-live="assertive" hidden>
@@ -112,7 +134,7 @@
         </button>
         <button type="button" role="tab" class="tab-btn" id="tab-apps" aria-selected="false" aria-controls="panel-apps" tabindex="-1">
           <span class="tab-btn__icon" aria-hidden="true">📺</span>
-          <span>Apps y HDMI</span>
+          <span id="tab-apps-label">Apps y HDMI</span>
         </button>
         <button type="button" role="tab" class="tab-btn" id="tab-keyboard" aria-selected="false" aria-controls="panel-keyboard" tabindex="-1">
           <span class="tab-btn__icon" aria-hidden="true">⌨️</span>
@@ -141,8 +163,8 @@
           <button type="button" class="pill-btn pill-btn--accent" data-key="Home" aria-label="Inicio Roku">
             <span aria-hidden="true">⌂</span> Inicio
           </button>
-          <button type="button" class="pill-btn" data-key="Info" aria-label="Opciones asterisco">
-            <span aria-hidden="true">✱</span> Info
+          <button type="button" class="pill-btn" data-key="Info" id="btn-remote-info" aria-label="Opciones asterisco">
+            <span aria-hidden="true" id="btn-remote-info-icon">✱</span> <span id="btn-remote-info-label">Info</span>
           </button>
           <button type="button" class="pill-btn" data-key="InstantReplay" aria-label="Repetir 10 segundos">
             <span aria-hidden="true">↺</span> -10s
@@ -197,34 +219,64 @@
           </div>
         </div>
 
-        <!-- Audio Volume Card (Live 0-100% + Delta + Presets) -->
+        <!-- Audio Volume Card (Capability-driven: Absolute 0-100%, Relative CEC/BT, or IR-only) -->
         <div class="card audio-card" id="audio-section">
           <div class="card__header">
-            <h2 class="card__title">Volumen en vivo</h2>
-            <div class="audio-readout">
+            <h2 class="card__title" id="audio-card-title">Volumen en vivo</h2>
+            <div class="audio-readout" id="audio-readout-box">
               <span class="audio-readout__delta" id="audio-delta-hint" hidden>Δ +0</span>
               <span class="audio-readout__value" id="audio-volume-value">--%</span>
             </div>
+            <span class="badge" id="audio-mode-badge" hidden>Bluetooth / HDMI-CEC</span>
           </div>
 
-          <div class="audio-slider-row">
-            <button type="button" class="icon-btn audio-mute-btn" id="btn-audio-mute" aria-pressed="false" aria-label="Silenciar TV" title="Silenciar (M)">
-              <span id="audio-mute-icon" aria-hidden="true">🔊</span>
+          <!-- Mode A: Absolute 0-100% (Roku TV) -->
+          <div class="audio-mode-view" id="audio-absolute-view">
+            <div class="audio-slider-row">
+              <button type="button" class="icon-btn audio-mute-btn" id="btn-audio-mute" aria-pressed="false" aria-label="Silenciar TV" title="Silenciar (M)">
+                <span id="audio-mute-icon" aria-hidden="true">🔊</span>
+              </button>
+              <input type="range" class="volume-slider" id="audio-volume-slider" min="0" max="100" value="20" aria-label="Nivel de volumen de 0 a 100 por ciento">
+            </div>
+
+            <div class="audio-steps" role="group" aria-label="Pasos rápidos de volumen">
+              <button type="button" class="step-btn" data-vol-step="-5">−5</button>
+              <button type="button" class="step-btn" data-vol-step="-1">−1</button>
+              <button type="button" class="step-btn" data-vol-step="1">+1</button>
+              <button type="button" class="step-btn" data-vol-step="5">+5</button>
+            </div>
+
+            <div class="audio-presets" role="group" aria-label="Ajustes rápidos de volumen">
+              <button type="button" class="chip-btn" data-vol-target="10">🌙 Noche (10%)</button>
+              <button type="button" class="chip-btn" data-vol-target="22">🛋 Diario (22%)</button>
+              <button type="button" class="chip-btn" data-vol-target="38">🎬 Cine (38%)</button>
+            </div>
+          </div>
+
+          <!-- Mode B: Relative Steps Only (Fire TV with ADB + Bluetooth / HDMI-CEC Audio) -->
+          <div class="audio-mode-view" id="audio-relative-view" hidden>
+            <div class="audio-relative-row" role="group" aria-label="Control de volumen relativo Bluetooth o HDMI-CEC">
+              <button type="button" class="step-btn audio-rel-btn" data-vol-step="-1" aria-label="Bajar volumen">
+                <span aria-hidden="true">🔉</span> Vol −
+              </button>
+              <button type="button" class="step-btn audio-rel-btn" id="btn-audio-rel-mute" aria-label="Silenciar">
+                <span aria-hidden="true">🔇</span> Mute
+              </button>
+              <button type="button" class="step-btn audio-rel-btn" data-vol-step="1" aria-label="Subir volumen">
+                <span aria-hidden="true">🔊</span> Vol +
+              </button>
+            </div>
+            <p class="helper-text">Control por pasos relativos vía ADB (:5555) hacia audio Bluetooth o barra HDMI-CEC.</p>
+          </div>
+
+          <!-- Mode C: Unsupported IR Only (Fire TV on offline TV) -->
+          <div class="audio-mode-view audio-ir-card" id="audio-ir-view" hidden>
+            <p class="audio-ir-card__text">
+              <strong>Volumen por Infrarrojo (IR):</strong> En una TV offline, los botones de volumen del control físico de Fire TV operan por IR directo al televisor y no por Wi-Fi.
+            </p>
+            <button type="button" class="btn btn--ghost btn--sm" id="btn-audio-enable-adb">
+              ¿Usas bocina Bluetooth o barra HDMI-CEC? Activar ADB
             </button>
-            <input type="range" class="volume-slider" id="audio-volume-slider" min="0" max="100" value="20" aria-label="Nivel de volumen de 0 a 100 por ciento">
-          </div>
-
-          <div class="audio-steps" role="group" aria-label="Pasos rápidos de volumen">
-            <button type="button" class="step-btn" data-vol-step="-5">−5</button>
-            <button type="button" class="step-btn" data-vol-step="-1">−1</button>
-            <button type="button" class="step-btn" data-vol-step="1">+1</button>
-            <button type="button" class="step-btn" data-vol-step="5">+5</button>
-          </div>
-
-          <div class="audio-presets" role="group" aria-label="Ajustes rápidos de volumen">
-            <button type="button" class="chip-btn" data-vol-target="10">🌙 Noche (10%)</button>
-            <button type="button" class="chip-btn" data-vol-target="22">🛋 Diario (22%)</button>
-            <button type="button" class="chip-btn" data-vol-target="38">🎬 Cine (38%)</button>
           </div>
         </div>
       </section>
@@ -233,20 +285,17 @@
       <div class="cockpit-right">
         <!-- PANEL 2: Apps, HDMI Inputs & ATSC Channels -->
         <section class="panel panel--apps" id="panel-apps" role="tabpanel" aria-labelledby="tab-apps" hidden>
-          <!-- Inputs Strip (5 normalized HDMI/AV/DTV) -->
-          <div class="card">
+          <!-- Inputs Strip (5 normalized HDMI/AV/DTV — hidden when !supports_hdmi_inputs) -->
+          <div class="card" id="inputs-card">
             <div class="card__header">
               <h2 class="card__title">Entradas HDMI / TV</h2>
-              <button type="button" class="btn btn--ghost btn--sm" id="btn-open-deeplink">
-                <span aria-hidden="true">🔗</span> Enviar Enlace
-              </button>
             </div>
             <div class="inputs-grid" id="inputs-grid" aria-live="polite">
               <div class="skeleton-row">Cargando entradas…</div>
             </div>
           </div>
 
-          <!-- Contextual ATSC 8-Channel Strip (visible when tvinput.dtv is active or toggled) -->
+          <!-- Contextual ATSC 8-Channel Strip (visible when tvinput.dtv is active and supports_atsc_channels) -->
           <div class="card atsc-card" id="atsc-card" hidden>
             <div class="card__header">
               <h2 class="card__title">Canales TV Abierta (ATSC)</h2>
@@ -255,11 +304,14 @@
             <div class="atsc-strip" id="atsc-strip"></div>
           </div>
 
-          <!-- Apps Grid (20 apps + search + favorites) -->
-          <div class="card">
+          <!-- Apps Grid (apps + search + favorites + deep-link) -->
+          <div class="card" id="apps-card">
             <div class="card__header card__header--wrap">
               <h2 class="card__title">Aplicaciones <span class="count-pill" id="apps-count">0</span></h2>
               <div class="apps-toolbar">
+                <button type="button" class="btn btn--ghost btn--sm" id="btn-open-deeplink">
+                  <span aria-hidden="true">🔗</span> Enviar Enlace
+                </button>
                 <input type="search" class="text-input text-input--sm" id="apps-search-input" placeholder="Filtrar apps…" aria-label="Buscar aplicación">
                 <button type="button" class="chip-btn" id="btn-filter-favorites" aria-pressed="false" title="Mostrar solo favoritas">
                   ★ Favoritas
@@ -326,7 +378,7 @@
               <h2 class="card__title">Temporizador de Apagado (24/7)</h2>
               <span class="badge badge--timer" id="sleep-timer-display">Inactivo</span>
             </div>
-            <p class="helper-text">Corre en el servidor Rust: apaga la TV puntualmente con <code>PowerOff</code> discreto aunque cierres el navegador.</p>
+            <p class="helper-text" id="sleep-timer-desc">Corre en el servidor Rust: apaga la TV puntualmente aunque cierres el navegador (independiente por habitación).</p>
             <div class="timer-grid" role="group" aria-label="Duración del temporizador">
               <button type="button" class="chip-btn" data-sleep-min="15">15 min</button>
               <button type="button" class="chip-btn" data-sleep-min="30">30 min</button>
@@ -339,7 +391,7 @@
           <!-- Brightness / Picture Macros (*) -->
           <div class="card">
             <div class="card__header card__header--wrap">
-              <h2 class="card__title">Macros de Imagen y Brillo (✱)</h2>
+              <h2 class="card__title" id="macros-card-title">Macros de Imagen y Brillo (✱)</h2>
               <div class="card__header-actions">
                 <button type="button" class="btn btn--danger btn--sm" id="btn-macro-abort" hidden>⏹ Detener</button>
                 <button type="button" class="btn btn--danger btn--sm" id="btn-macros-record" title="Grabar una macro usando el control remoto web">⏺ Grabar con control</button>
@@ -380,7 +432,11 @@
                 <dd id="diag-rtt">—</dd>
               </div>
               <div class="diag-stat">
-                <dt>Modo ECP</dt>
+                <dt>Dispositivo / Protocolo</dt>
+                <dd id="diag-device-protocol">—</dd>
+              </div>
+              <div class="diag-stat">
+                <dt>Modo ECP / Vinculación</dt>
                 <dd id="diag-ecp-mode">—</dd>
               </div>
               <div class="diag-stat">
@@ -434,8 +490,8 @@
   <!-- MODAL 1: PowerOff Anti-Accident Confirmation (autofocus on Cancel) -->
   <dialog class="modal" id="dialog-power-off" closedby="any" aria-labelledby="dialog-power-title">
     <div class="modal__content">
-      <h2 class="modal__title" id="dialog-power-title">¿Apagar la Hisense Roku TV?</h2>
-      <p class="modal__desc">Se enviará el comando discreto <code>PowerOff</code> para poner el televisor en reposo.</p>
+      <h2 class="modal__title" id="dialog-power-title">¿Apagar la TV?</h2>
+      <p class="modal__desc" id="dialog-power-desc">Se enviará el comando discreto <code>PowerOff</code> para poner el televisor en reposo.</p>
       <div class="modal__actions">
         <button type="button" class="btn btn--ghost" id="btn-power-cancel" autofocus>Cancelar</button>
         <button type="button" class="btn btn--danger" id="btn-power-confirm">Apagar TV</button>
@@ -499,7 +555,7 @@
           </div>
         </div>
         <div class="live-cal-bar" id="live-cal-bar" role="group" aria-label="Teclas de calibración en vivo">
-          <button type="button" class="live-cal-btn" data-cal-key="Info" data-cal-delay="850">✱ Info</button>
+          <button type="button" class="live-cal-btn" id="live-cal-info-btn" data-cal-key="Info" data-cal-delay="850">✱ Info</button>
           <button type="button" class="live-cal-btn" data-cal-key="Select" data-cal-delay="550">OK</button>
           <button type="button" class="live-cal-btn" data-cal-key="Up" data-cal-delay="350">↑</button>
           <button type="button" class="live-cal-btn" data-cal-key="Down" data-cal-delay="350">↓</button>
@@ -539,63 +595,165 @@
     </div>
   </dialog>
 
-  <!-- MODAL 5: Initial Setup & Room Selector -->
-  <dialog class="modal" id="dialog-setup" closedby="any" aria-labelledby="dialog-setup-title">
+  <!-- MODAL 5: Guided 3-Step Initial Setup Wizard (Zero-Clutter Onboarding) -->
+  <dialog class="modal modal--wizard" id="dialog-setup" closedby="any" aria-labelledby="dialog-setup-title">
     <div class="modal__content">
       <div class="modal__header">
-        <h2 class="modal__title" id="dialog-setup-title">Configuración Inicial de TV</h2>
+        <div>
+          <h2 class="modal__title" id="dialog-setup-title">Configurar tu TV</h2>
+          <p class="wizard-subtitle" id="dialog-setup-desc">Solo toma unos segundos en tu Wi-Fi</p>
+        </div>
         <button type="button" class="icon-btn icon-btn--sm" data-close-dialog="dialog-setup" aria-label="Cerrar">✕</button>
       </div>
-      <p class="modal__desc">Selecciona tu Roku TV en la red local e indica en qué habitación se encuentra.</p>
 
-      <div class="setup-section">
-        <div class="setup-section__head">
-          <span class="field-label">1. Buscar Roku TV en tu Wi-Fi</span>
-          <button type="button" class="btn btn--primary btn--sm" id="btn-setup-scan">🔍 Buscar TVs</button>
+      <!-- 3-Step Visual Stepper -->
+      <ol class="wizard-stepper" id="setup-stepper" aria-label="Pasos de configuración">
+        <li class="wizard-stepper__item is-active" data-step-dot="1">
+          <span class="wizard-stepper__num">1</span>
+          <span class="wizard-stepper__label">Elegir TV</span>
+        </li>
+        <li class="wizard-stepper__item" data-step-dot="2">
+          <span class="wizard-stepper__num">2</span>
+          <span class="wizard-stepper__label">Habitación</span>
+        </li>
+        <li class="wizard-stepper__item" data-step-dot="3">
+          <span class="wizard-stepper__num">3</span>
+          <span class="wizard-stepper__label">¡Listo!</span>
+        </li>
+      </ol>
+
+      <!-- STEP 1: Choose your TV -->
+      <div class="wizard-step" id="setup-step-1">
+        <div class="wizard-step__head">
+          <span class="wizard-step__prompt">Toca la TV o Fire TV que quieres controlar:</span>
+          <button type="button" class="btn btn--ghost btn--sm" id="btn-setup-scan">↻ Volver a buscar</button>
         </div>
-        <div class="setup-devices" id="setup-devices-list">
-          <p class="empty-state">Pulsa <strong>Buscar TVs</strong> o ingresa la IP manualmente.</p>
+
+        <div class="wizard-devices" id="setup-devices-list">
+          <p class="empty-state">Buscando televisores en tu Wi-Fi…</p>
         </div>
-        <div class="setup-manual-row">
-          <input type="text" class="text-input" id="setup-manual-ip" placeholder="IP manual (ej. 192.168.1.100)" inputmode="decimal">
-          <button type="button" class="btn btn--ghost btn--sm" id="btn-setup-probe-ip">Probar IP</button>
-        </div>
+
+        <details class="wizard-disclosure" id="setup-manual-details">
+          <summary>¿No aparece tu TV? Ingresar IP manualmente</summary>
+          <div class="wizard-disclosure__body">
+            <div class="setup-kind-row" role="group" aria-label="Tipo de dispositivo manual">
+              <button type="button" class="chip-btn is-active" id="setup-kind-roku" data-setup-kind="roku_ecp" aria-pressed="true">📺 Roku TV</button>
+              <button type="button" class="chip-btn" id="setup-kind-firetv" data-setup-kind="fire_tv" aria-pressed="false">🔥 Fire TV Stick</button>
+            </div>
+            <div class="setup-manual-row">
+              <input type="text" class="text-input" id="setup-manual-ip" placeholder="Ej. 192.168.1.105" inputmode="decimal">
+              <button type="button" class="btn btn--primary btn--sm" id="btn-setup-probe-ip">Continuar →</button>
+            </div>
+          </div>
+        </details>
       </div>
 
-      <form id="form-setup-save" class="modal__form">
+      <!-- STEP 2: Pick Room (+ Auto PIN for Fire TV) -->
+      <form class="wizard-step" id="form-setup-save" hidden>
+        <input type="hidden" id="setup-device-id" value="">
+        <input type="hidden" id="setup-device-kind" value="roku_ecp">
         <input type="hidden" id="setup-serial" value="">
         <input type="hidden" id="setup-friendly-name" value="">
         <input type="hidden" id="setup-model-name" value="">
+        <input type="hidden" id="setup-firetv-token" value="">
 
-        <label class="field-label">
-          <span>2. ¿En qué habitación está esta TV?</span>
-          <div class="room-chips" id="setup-room-chips" role="group" aria-label="Habitaciones sugeridas">
-            <button type="button" class="chip-btn" data-room="Sala">Sala</button>
-            <button type="button" class="chip-btn" data-room="Cuarto de estar">Cuarto de estar</button>
-            <button type="button" class="chip-btn" data-room="Recámara principal">Recámara principal</button>
-            <button type="button" class="chip-btn" data-room="Recámara">Recámara</button>
-            <button type="button" class="chip-btn" data-room="Comedor">Comedor</button>
-            <button type="button" class="chip-btn" data-room="Estudio">Estudio</button>
+        <!-- Selected TV summary pill with Back button -->
+        <div class="wizard-selected-banner" id="setup-selected-banner">
+          <div class="wizard-selected-banner__info">
+            <span class="wizard-brand-dot" id="setup-selected-dot" data-kind="roku_ecp"></span>
+            <div>
+              <strong id="setup-selected-name">40" Hisense Roku TV</strong>
+              <span class="wizard-selected-banner__meta" id="setup-selected-meta">Roku TV · 192.168.1.100</span>
+            </div>
           </div>
-          <input type="text" class="text-input" id="setup-room-input" placeholder="Ej. Cuarto de estar, Recámara..." required>
-        </label>
-
-        <div class="setup-grid-2">
-          <label class="field-label">
-            <span>IP de la TV</span>
-            <input type="text" class="text-input" id="setup-ip-input" placeholder="192.168.1.100" required>
-          </label>
-          <label class="field-label">
-            <span>MAC Wi-Fi (WoWLAN)</span>
-            <input type="text" class="text-input" id="setup-mac-input" placeholder="aa:bb:cc:dd:ee:ff">
-          </label>
+          <button type="button" class="btn btn--ghost btn--sm" id="btn-setup-back-step1">← Cambiar</button>
         </div>
+
+        <!-- Room Picker (Big Friendly Tiles) -->
+        <div class="wizard-field">
+          <span class="wizard-step__prompt">¿En qué habitación está?</span>
+          <div class="wizard-rooms-grid" id="setup-room-chips" role="group" aria-label="Elegir habitación">
+            <button type="button" class="wizard-room-tile" data-room="Sala"><span class="wizard-room-tile__icon">🛋️</span><span>Sala</span></button>
+            <button type="button" class="wizard-room-tile" data-room="Recámara"><span class="wizard-room-tile__icon">🛏️</span><span>Recámara</span></button>
+            <button type="button" class="wizard-room-tile" data-room="Cuarto de estar"><span class="wizard-room-tile__icon">📺</span><span>Cuarto de estar</span></button>
+            <button type="button" class="wizard-room-tile" data-room="Recámara principal"><span class="wizard-room-tile__icon">🌙</span><span>Recámara principal</span></button>
+            <button type="button" class="wizard-room-tile" data-room="Comedor"><span class="wizard-room-tile__icon">🍽️</span><span>Comedor</span></button>
+            <button type="button" class="wizard-room-tile" data-room="Estudio"><span class="wizard-room-tile__icon">💻</span><span>Estudio</span></button>
+          </div>
+          <input type="text" class="text-input" id="setup-room-input" placeholder="O escribe otro nombre de habitación…" required>
+        </div>
+
+        <!-- Fire TV Simple PIN Card (auto-shown only when Fire TV is selected) -->
+        <div class="wizard-pin-card" id="setup-firetv-section" hidden>
+          <div class="wizard-pin-card__head">
+            <div>
+              <strong>Código de 4 dígitos en tu TV</strong>
+              <p class="helper-text" id="setup-pin-hint">Enviamos un código a tu pantalla; escríbelo abajo para vincular.</p>
+            </div>
+            <span class="ecp-pill ecp-pill--warn" id="setup-firetv-pin-status">Pendiente</span>
+          </div>
+          <div class="wizard-pin-row">
+            <input type="text" class="text-input wizard-pin-input" id="setup-firetv-pin" placeholder="• • • •" inputmode="numeric" maxlength="4" pattern="[0-9]{4}" autocomplete="one-time-code" aria-label="Código PIN de 4 dígitos">
+            <button type="button" class="btn btn--ghost btn--sm" id="btn-firetv-pin-display">📺 Reenviar PIN</button>
+            <button type="button" class="btn btn--primary btn--sm" id="btn-firetv-pin-verify" hidden>Verificar</button>
+          </div>
+          <p class="wizard-tip">💡 Consejo: conecta el Fire TV Stick al enchufe de pared (no al USB de la TV) para poder encenderla desde aquí.</p>
+        </div>
+
+        <!-- Technical Advanced Settings (Collapsed & Clean) -->
+        <details class="wizard-disclosure" id="setup-advanced-details">
+          <summary>⚙ Opciones avanzadas (IP, MAC, ADB)</summary>
+          <div class="wizard-disclosure__body">
+            <div class="setup-grid-2">
+              <label class="field-label">
+                <span>IP de la TV</span>
+                <input type="text" class="text-input" id="setup-ip-input" placeholder="192.168.1.100" required>
+              </label>
+              <label class="field-label">
+                <span id="setup-mac-label">MAC Wi-Fi (WoWLAN)</span>
+                <input type="text" class="text-input" id="setup-mac-input" placeholder="aa:bb:cc:dd:ee:ff">
+              </label>
+            </div>
+
+            <div id="setup-firetv-adb-wrap" hidden>
+              <label class="checkbox-label">
+                <input type="checkbox" id="setup-wall-power-check" checked>
+                <span>Fire TV conectado a corriente de pared (AC)</span>
+              </label>
+              <div class="setup-adb-body" style="margin-top: 8px;">
+                <div class="setup-section__head">
+                  <button type="button" class="btn btn--ghost btn--sm" id="btn-firetv-adb-connect">🔑 Vincular ADB :5555</button>
+                  <span class="ecp-pill ecp-pill--warn" id="setup-firetv-adb-status">No vinculado</span>
+                </div>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="setup-firetv-cec-vol">
+                  <span>Habilitar volumen Bluetooth / barra HDMI-CEC por ADB</span>
+                </label>
+              </div>
+            </div>
+
+            <div style="margin-top: 8px;">
+              <button type="button" class="btn btn--danger btn--sm" id="btn-setup-delete-device" hidden>🗑 Eliminar esta TV</button>
+            </div>
+          </div>
+        </details>
 
         <div class="modal__actions">
           <button type="button" class="btn btn--ghost" data-close-dialog="dialog-setup">Cancelar</button>
-          <button type="submit" class="btn btn--primary" id="btn-setup-save">Guardar y continuar</button>
+          <button type="submit" class="btn btn--primary" id="btn-setup-save">Guardar TV ✓</button>
         </div>
       </form>
+
+      <!-- STEP 3: Done! Add another TV or Start Controlling -->
+      <div class="wizard-step wizard-done" id="setup-step-3" hidden>
+        <div class="wizard-done__badge" aria-hidden="true">✓</div>
+        <h3 class="wizard-done__title" id="setup-done-title">¡TV lista para controlar!</h3>
+        <p class="wizard-done__sub" id="setup-done-sub">Ya puedes usar tu celular o PC como control remoto.</p>
+        <div class="wizard-done__actions">
+          <button type="button" class="btn btn--ghost" id="btn-setup-add-another">＋ Agregar otra TV</button>
+          <button type="button" class="btn btn--primary" id="btn-setup-finish">🎮 Ir a mi control</button>
+        </div>
+      </div>
     </div>
   </dialog>
 
