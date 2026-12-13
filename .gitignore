@@ -1,0 +1,22 @@
+# Rust build artifacts
+target/
+**/*.rs.bk
+
+# Runtime persisted user data (TV IP/MAC/serial, icons cache, macros, hidden apps)
+data/
+
+# Local environment secrets & overrides
+.env
+.env.*
+!.env.example
+
+# Local TLS certificates
+certs/
+
+# Local planning notes containing environment-specific identifiers
+*_plan.md
+
+# OS / Editor / Logs
+*.log
+.DS_Store
+Thumbs.db

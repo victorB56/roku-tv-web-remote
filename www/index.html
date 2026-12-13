@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="es" data-theme="oled">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#000000">
+  <meta name="color-scheme" content="dark">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="description" content="Control remoto web 24/7 para Hisense Roku TV 40H4+">
+  <title>Roku TV — Cuarto de estar</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
+  <link rel="stylesheet" href="/css/tokens.css">
+  <link rel="stylesheet" href="/css/layout.css">
+  <link rel="stylesheet" href="/css/components.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header Bar -->
+    <header class="top-bar" role="banner">
+      <div class="top-bar__brand">
+        <span class="status-dot" id="tv-status-dot" data-state="connecting" aria-hidden="true"></span>
+        <div class="top-bar__titles">
+          <h1 class="top-bar__title" id="tv-name">40&quot; Hisense Roku TV</h1>
+          <p class="top-bar__subtitle" id="tv-subtitle">Conectando con la TV…</p>
+        </div>
+      </div>
+
+      <div class="top-bar__actions">
+        <span class="badge badge--timer" id="header-timer-badge" hidden aria-live="polite">
+          <span aria-hidden="true">⏱</span>
+          <span id="header-timer-text">00:00</span>
+        </span>
+        <button type="button" class="icon-btn" id="btn-open-setup" aria-label="Configurar TV y habitación" title="Configurar TV (Setup)">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+        <button type="button" class="icon-btn" id="btn-open-qr" aria-label="Mostrar código QR de red local" title="Código QR LAN">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1"/>
+            <rect x="14" y="3" width="7" height="7" rx="1"/>
+            <rect x="3" y="14" width="7" height="7" rx="1"/>
+            <path d="M14 14h3v3h-3zM20 14v3h-3M14 20h7"/>
+          </svg>
+        </button>
+        <button type="button" class="power-btn" id="btn-power-toggle" data-power="unknown" aria-label="Encender o apagar TV" title="Encender / Apagar">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2v10"/>
+            <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
+          </svg>
+          <span class="power-btn__label" id="power-btn-label">Power</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- RCA Guided Alert Banner (403 Permissive / Deep Sleep / HomeScreenGuard / DHCP) -->
+    <section class="rca-banner" id="rca-banner" role="alert" aria-live="assertive" hidden>
+      <div class="rca-banner__body">
+        <div class="rca-banner__header">
+          <span class="rca-banner__code" id="rca-banner-code">RCA</span>
+          <strong class="rca-banner__title" id="rca-banner-title">Aviso de diagnóstico</strong>
+        </div>
+        <p class="rca-banner__remediation" id="rca-banner-remediation"></p>
+        <p class="rca-banner__evidence" id="rca-banner-evidence"></p>
+      </div>
+      <div class="rca-banner__actions">
+        <button type="button" class="btn btn--primary btn--sm" id="rca-banner-cta" hidden>Encender (WoWLAN)</button>
+        <button type="button" class="icon-btn icon-btn--sm" id="rca-banner-dismiss" aria-label="Cerrar aviso">✕</button>
+      </div>
+    </section>
+
+    <!-- Live Macro Recording Bar (visible across all tabs while recording) -->
+    <section class="recording-bar" id="recording-bar" role="status" aria-live="polite" hidden>
+      <div class="recording-bar__info">
+        <div class="recording-bar__top">
+          <span class="recording-dot" aria-hidden="true"></span>
+          <strong class="recording-bar__title" id="recording-bar-title">Grabando macro…</strong>
+          <span class="badge" id="recording-bar-count">0 pasos</span>
+        </div>
+        <div class="recording-bar__preview" id="recording-bar-preview">Pulsa botones del control (D-Pad, OK, ✱ Info, Atrás)…</div>
+      </div>
+      <div class="recording-bar__actions">
+        <button type="button" class="btn btn--ghost btn--sm" id="btn-rec-undo" disabled>↩ Deshacer</button>
+        <button type="button" class="btn btn--primary btn--sm" id="btn-rec-save" disabled>💾 Guardar</button>
+        <button type="button" class="btn btn--danger btn--sm" id="btn-rec-cancel">Cancelar</button>
+      </div>
+    </section>
+
+    <!-- Uninstall Guide Banner (Asistente rápido "Eliminar en TV") -->
+    <section class="uninstall-bar" id="uninstall-guide-bar" role="status" aria-live="polite" hidden>
+      <div class="uninstall-bar__info">
+        <strong class="uninstall-bar__title" id="uninstall-guide-title">🗑 Eliminar app en TV</strong>
+        <p class="uninstall-bar__steps" id="uninstall-guide-steps">1. Muévete hasta la app · 2. Toca [✱ Opciones] · 3. Elige &quot;Eliminar app&quot; y OK</p>
+      </div>
+      <div class="uninstall-bar__actions">
+        <button type="button" class="btn btn--primary btn--sm" id="btn-uninstall-info">✱ Opciones</button>
+        <button type="button" class="btn btn--ghost btn--sm" id="btn-uninstall-done">Listo</button>
+      </div>
+    </section>
+
+    <!-- Single-row Scrollable Navigation Tabs (WCAG 1.4.1 border-bottom indicator) -->
+    <nav class="tab-nav" aria-label="Secciones de control">
+      <div class="tab-list" role="tablist" id="main-tablist">
+        <button type="button" role="tab" class="tab-btn tab-btn--mobile-only" id="tab-remote" aria-selected="true" aria-controls="panel-remote" tabindex="0">
+          <span class="tab-btn__icon" aria-hidden="true">🎮</span>
+          <span>Control</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" id="tab-apps" aria-selected="false" aria-controls="panel-apps" tabindex="-1">
+          <span class="tab-btn__icon" aria-hidden="true">📺</span>
+          <span>Apps y HDMI</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" id="tab-keyboard" aria-selected="false" aria-controls="panel-keyboard" tabindex="-1">
+          <span class="tab-btn__icon" aria-hidden="true">⌨️</span>
+          <span>Teclado</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" id="tab-macros" aria-selected="false" aria-controls="panel-macros" tabindex="-1">
+          <span class="tab-btn__icon" aria-hidden="true">✨</span>
+          <span>Macros</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" id="tab-diagnostics" aria-selected="false" aria-controls="panel-diagnostics" tabindex="-1">
+          <span class="tab-btn__icon" aria-hidden="true">🩺</span>
+          <span>Diagnóstico</span>
+        </button>
+      </div>
+    </nav>
+
+    <!-- Main Cockpit Grid: Left = Pinned Remote+Audio on Desktop, Right = Active Feature Panel -->
+    <main class="cockpit-grid" id="main-content">
+      <!-- PANEL 1: Remote & Audio (Always visible in left column >= 1024px) -->
+      <section class="panel panel--remote" id="panel-remote" role="tabpanel" aria-labelledby="tab-remote">
+        <!-- Quick Navigation Row -->
+        <div class="card remote-quick-row">
+          <button type="button" class="pill-btn" data-key="Back" aria-label="Atrás">
+            <span aria-hidden="true">↩</span> Atrás
+          </button>
+          <button type="button" class="pill-btn pill-btn--accent" data-key="Home" aria-label="Inicio Roku">
+            <span aria-hidden="true">⌂</span> Inicio
+          </button>
+          <button type="button" class="pill-btn" data-key="Info" aria-label="Opciones asterisco">
+            <span aria-hidden="true">✱</span> Info
+          </button>
+          <button type="button" class="pill-btn" data-key="InstantReplay" aria-label="Repetir 10 segundos">
+            <span aria-hidden="true">↺</span> -10s
+          </button>
+        </div>
+
+        <!-- Mode Toggle: D-Pad vs Swipe Trackpad -->
+        <div class="card remote-pad-card">
+          <div class="card__header">
+            <h2 class="card__title">Navegación</h2>
+            <div class="segmented" role="group" aria-label="Modo de control">
+              <button type="button" class="segmented__btn is-active" id="btn-mode-dpad" aria-pressed="true">D-Pad</button>
+              <button type="button" class="segmented__btn" id="btn-mode-trackpad" aria-pressed="false">Trackpad</button>
+            </div>
+          </div>
+
+          <!-- Circular Tactile D-Pad -->
+          <div class="dpad-container" id="dpad-view">
+            <div class="dpad" role="group" aria-label="Cruceta direccional">
+              <button type="button" class="dpad__btn dpad__btn--up" data-hold-key="Up" aria-label="Arriba">
+                <span aria-hidden="true">▲</span>
+              </button>
+              <button type="button" class="dpad__btn dpad__btn--left" data-hold-key="Left" aria-label="Izquierda">
+                <span aria-hidden="true">◀</span>
+              </button>
+              <button type="button" class="dpad__btn dpad__btn--ok" data-key="Select" aria-label="Seleccionar OK">
+                OK
+              </button>
+              <button type="button" class="dpad__btn dpad__btn--right" data-hold-key="Right" aria-label="Derecha">
+                <span aria-hidden="true">▶</span>
+              </button>
+              <button type="button" class="dpad__btn dpad__btn--down" data-hold-key="Down" aria-label="Abajo">
+                <span aria-hidden="true">▼</span>
+              </button>
+            </div>
+            <p class="helper-text">Mantén pulsada una dirección para desplazarte rápido (watchdog 2.5 s).</p>
+          </div>
+
+          <!-- Gesture Trackpad -->
+          <div class="trackpad-container" id="trackpad-view" hidden>
+            <div class="trackpad-surface" id="trackpad-surface" tabindex="0" role="application" aria-label="Superficie táctil: desliza para navegar, toca para OK">
+              <span class="trackpad-surface__hint" id="trackpad-feedback">Desliza ↑ ↓ ← → · Toca para OK</span>
+            </div>
+            <p class="helper-text">En PC también puedes usar Flechas, Enter, Backspace, Espacio y M.</p>
+          </div>
+
+          <!-- Media Transport Row -->
+          <div class="media-row" role="group" aria-label="Controles de reproducción">
+            <button type="button" class="media-btn" data-key="Rev" aria-label="Retroceder">⏪</button>
+            <button type="button" class="media-btn media-btn--primary" data-key="Play" aria-label="Reproducir o pausar">⏯</button>
+            <button type="button" class="media-btn" data-key="Fwd" aria-label="Avanzar">⏩</button>
+          </div>
+        </div>
+
+        <!-- Audio Volume Card (Live 0-100% + Delta + Presets) -->
+        <div class="card audio-card" id="audio-section">
+          <div class="card__header">
+            <h2 class="card__title">Volumen en vivo</h2>
+            <div class="audio-readout">
+              <span class="audio-readout__delta" id="audio-delta-hint" hidden>Δ +0</span>
+              <span class="audio-readout__value" id="audio-volume-value">--%</span>
+            </div>
+          </div>
+
+          <div class="audio-slider-row">
+            <button type="button" class="icon-btn audio-mute-btn" id="btn-audio-mute" aria-pressed="false" aria-label="Silenciar TV" title="Silenciar (M)">
+              <span id="audio-mute-icon" aria-hidden="true">🔊</span>
+            </button>
+            <input type="range" class="volume-slider" id="audio-volume-slider" min="0" max="100" value="20" aria-label="Nivel de volumen de 0 a 100 por ciento">
+          </div>
+
+          <div class="audio-steps" role="group" aria-label="Pasos rápidos de volumen">
+            <button type="button" class="step-btn" data-vol-step="-5">−5</button>
+            <button type="button" class="step-btn" data-vol-step="-1">−1</button>
+            <button type="button" class="step-btn" data-vol-step="1">+1</button>
+            <button type="button" class="step-btn" data-vol-step="5">+5</button>
+          </div>
+
+          <div class="audio-presets" role="group" aria-label="Ajustes rápidos de volumen">
+            <button type="button" class="chip-btn" data-vol-target="10">🌙 Noche (10%)</button>
+            <button type="button" class="chip-btn" data-vol-target="22">🛋 Diario (22%)</button>
+            <button type="button" class="chip-btn" data-vol-target="38">🎬 Cine (38%)</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column Container (holds tabbed feature panels on desktop) -->
+      <div class="cockpit-right">
+        <!-- PANEL 2: Apps, HDMI Inputs & ATSC Channels -->
+        <section class="panel panel--apps" id="panel-apps" role="tabpanel" aria-labelledby="tab-apps" hidden>
+          <!-- Inputs Strip (5 normalized HDMI/AV/DTV) -->
+          <div class="card">
+            <div class="card__header">
+              <h2 class="card__title">Entradas HDMI / TV</h2>
+              <button type="button" class="btn btn--ghost btn--sm" id="btn-open-deeplink">
+                <span aria-hidden="true">🔗</span> Enviar Enlace
+              </button>
+            </div>
+            <div class="inputs-grid" id="inputs-grid" aria-live="polite">
+              <div class="skeleton-row">Cargando entradas…</div>
+            </div>
+          </div>
+
+          <!-- Contextual ATSC 8-Channel Strip (visible when tvinput.dtv is active or toggled) -->
+          <div class="card atsc-card" id="atsc-card" hidden>
+            <div class="card__header">
+              <h2 class="card__title">Canales TV Abierta (ATSC)</h2>
+              <span class="badge" id="atsc-active-badge">Antena</span>
+            </div>
+            <div class="atsc-strip" id="atsc-strip"></div>
+          </div>
+
+          <!-- Apps Grid (20 apps + search + favorites) -->
+          <div class="card">
+            <div class="card__header card__header--wrap">
+              <h2 class="card__title">Aplicaciones <span class="count-pill" id="apps-count">0</span></h2>
+              <div class="apps-toolbar">
+                <input type="search" class="text-input text-input--sm" id="apps-search-input" placeholder="Filtrar apps…" aria-label="Buscar aplicación">
+                <button type="button" class="chip-btn" id="btn-filter-favorites" aria-pressed="false" title="Mostrar solo favoritas">
+                  ★ Favoritas
+                </button>
+                <button type="button" class="chip-btn" id="btn-filter-hidden" aria-pressed="false" title="Ver aplicaciones ocultas">
+                  👁 Ocultas (0)
+                </button>
+              </div>
+            </div>
+            <div class="apps-grid" id="apps-grid" aria-live="polite">
+              <div class="skeleton-row">Cargando aplicaciones…</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PANEL 3: Keyboard (Lit_ Spanish UTF-8 + Global Roku Search) -->
+        <section class="panel panel--keyboard" id="panel-keyboard" role="tabpanel" aria-labelledby="tab-keyboard" hidden>
+          <!-- Global Roku Search -->
+          <div class="card">
+            <div class="card__header">
+              <h2 class="card__title">Búsqueda Global Roku</h2>
+              <span class="badge">Search → 750ms → Lit_</span>
+            </div>
+            <form class="input-form" id="form-global-search">
+              <input type="search" class="text-input" id="input-global-search" placeholder="Película, serie o actor (ej. El Señor de los Anillos)…" autocomplete="off" required>
+              <button type="submit" class="btn btn--primary" id="btn-global-search">Buscar</button>
+            </form>
+            <p class="helper-text">Enciende la TV si está dormida, abre la búsqueda de Roku y escribe automáticamente en español.</p>
+          </div>
+
+          <!-- Direct Lit_ Text Sender -->
+          <div class="card">
+            <div class="card__header">
+              <h2 class="card__title">Teclado en Español (Lit_)</h2>
+              <span class="badge" id="keyboard-status">Listo</span>
+            </div>
+            <form class="input-form" id="form-text-send">
+              <input type="text" class="text-input" id="input-lit-text" placeholder="Escribe texto para enviar al cuadro activo…" autocomplete="off">
+              <button type="submit" class="btn btn--primary" id="btn-send-text">Enviar</button>
+            </form>
+
+            <!-- Spanish Quick Keys -->
+            <div class="spanish-keys" role="group" aria-label="Caracteres rápidos en español">
+              <button type="button" class="key-chip" data-lit-char="ñ">ñ</button>
+              <button type="button" class="key-chip" data-lit-char="á">á</button>
+              <button type="button" class="key-chip" data-lit-char="é">é</button>
+              <button type="button" class="key-chip" data-lit-char="í">í</button>
+              <button type="button" class="key-chip" data-lit-char="ó">ó</button>
+              <button type="button" class="key-chip" data-lit-char="ú">ú</button>
+              <button type="button" class="key-chip" data-lit-char="ü">ü</button>
+              <button type="button" class="key-chip" data-lit-char="¿">¿</button>
+              <button type="button" class="key-chip" data-lit-char="¡">¡</button>
+              <button type="button" class="key-chip key-chip--action" data-key="Backspace" aria-label="Borrar carácter">⌫ Borrar</button>
+              <button type="button" class="key-chip key-chip--action" data-key="Enter" aria-label="Confirmar Enter">↵ Enter</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- PANEL 4: Macros (* Brightness/Night) & 24/7 Sleep Timer -->
+        <section class="panel panel--macros" id="panel-macros" role="tabpanel" aria-labelledby="tab-macros" hidden>
+          <!-- Sleep Timer 24/7 -->
+          <div class="card">
+            <div class="card__header">
+              <h2 class="card__title">Temporizador de Apagado (24/7)</h2>
+              <span class="badge badge--timer" id="sleep-timer-display">Inactivo</span>
+            </div>
+            <p class="helper-text">Corre en el servidor Rust: apaga la TV puntualmente con <code>PowerOff</code> discreto aunque cierres el navegador.</p>
+            <div class="timer-grid" role="group" aria-label="Duración del temporizador">
+              <button type="button" class="chip-btn" data-sleep-min="15">15 min</button>
+              <button type="button" class="chip-btn" data-sleep-min="30">30 min</button>
+              <button type="button" class="chip-btn" data-sleep-min="60">60 min</button>
+              <button type="button" class="chip-btn" data-sleep-min="90">90 min</button>
+              <button type="button" class="chip-btn chip-btn--danger" data-sleep-min="0" id="btn-sleep-cancel" hidden>Cancelar</button>
+            </div>
+          </div>
+
+          <!-- Brightness / Picture Macros (*) -->
+          <div class="card">
+            <div class="card__header card__header--wrap">
+              <h2 class="card__title">Macros de Imagen y Brillo (✱)</h2>
+              <div class="card__header-actions">
+                <button type="button" class="btn btn--danger btn--sm" id="btn-macro-abort" hidden>⏹ Detener</button>
+                <button type="button" class="btn btn--danger btn--sm" id="btn-macros-record" title="Grabar una macro usando el control remoto web">⏺ Grabar con control</button>
+                <button type="button" class="btn btn--ghost btn--sm" id="btn-macros-reset" title="Restaurar macros de fábrica">↺ Restaurar</button>
+                <button type="button" class="btn btn--ghost btn--sm" id="btn-open-calibrate">＋ Nueva</button>
+              </div>
+            </div>
+
+            <!-- HomeScreenGuard notice -->
+            <div class="inline-notice" id="macro-home-guard-notice" hidden>
+              <strong>🛡 Guarda Anti-Home activa:</strong> Estás en <em>Roku Home</em>. Abre primero un video o entrada HDMI antes de ejecutar macros con <code>Info (✱)</code>.
+            </div>
+
+            <div class="macros-list" id="macros-list" aria-live="polite">
+              <div class="skeleton-row">Cargando macros…</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PANEL 5: Diagnostics RCA -->
+        <section class="panel panel--diagnostics" id="panel-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
+          <div class="card">
+            <div class="card__header">
+              <h2 class="card__title">Salud y Telemetría RCA</h2>
+              <div class="card__header-actions">
+                <button type="button" class="btn btn--ghost btn--sm" id="btn-diag-refresh">↻ Actualizar</button>
+                <button type="button" class="btn btn--primary btn--sm" id="btn-discover-now">🔍 Redescubrir TV</button>
+              </div>
+            </div>
+
+            <dl class="diag-grid" id="diag-metrics">
+              <div class="diag-stat">
+                <dt>IP de la TV</dt>
+                <dd id="diag-tv-ip">—</dd>
+              </div>
+              <div class="diag-stat">
+                <dt>Latencia RTT</dt>
+                <dd id="diag-rtt">—</dd>
+              </div>
+              <div class="diag-stat">
+                <dt>Modo ECP</dt>
+                <dd id="diag-ecp-mode">—</dd>
+              </div>
+              <div class="diag-stat">
+                <dt>Energía</dt>
+                <dd id="diag-power-mode">—</dd>
+              </div>
+              <div class="diag-stat">
+                <dt>Descubrimiento</dt>
+                <dd id="diag-discovery-method">—</dd>
+              </div>
+              <div class="diag-stat">
+                <dt>Clientes SSE / Iconos</dt>
+                <dd id="diag-clients-cache">—</dd>
+              </div>
+            </dl>
+          </div>
+
+          <div class="card">
+            <div class="card__header">
+              <h2 class="card__title">Bitácora de Causa Raíz (RCA)</h2>
+              <span class="count-pill" id="diag-incidents-count">0</span>
+            </div>
+            <div class="incidents-list" id="diag-incidents-list" aria-live="polite">
+              <p class="helper-text">Sin incidentes registrados. Todo operando con normalidad.</p>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Fixed Bottom Now-Playing Bar -->
+    <footer class="now-playing" id="now-playing-bar" role="contentinfo">
+      <div class="now-playing__info">
+        <span class="now-playing__dot" id="np-dot" aria-hidden="true"></span>
+        <div class="now-playing__text">
+          <strong class="now-playing__app" id="np-app-name">Roku TV</strong>
+          <span class="now-playing__meta" id="np-meta">Esperando estado…</span>
+        </div>
+      </div>
+      <div class="now-playing__controls">
+        <span class="now-playing__vol" id="np-vol-pill" title="Volumen actual">🔊 --%</span>
+        <button type="button" class="icon-btn icon-btn--sm" data-key="Play" aria-label="Reproducir o pausar">⏯</button>
+        <button type="button" class="icon-btn icon-btn--sm" id="np-mute-btn" aria-label="Silenciar">🔇</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Toast feedback region -->
+  <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- MODAL 1: PowerOff Anti-Accident Confirmation (autofocus on Cancel) -->
+  <dialog class="modal" id="dialog-power-off" closedby="any" aria-labelledby="dialog-power-title">
+    <div class="modal__content">
+      <h2 class="modal__title" id="dialog-power-title">¿Apagar la Hisense Roku TV?</h2>
+      <p class="modal__desc">Se enviará el comando discreto <code>PowerOff</code> para poner el televisor en reposo.</p>
+      <div class="modal__actions">
+        <button type="button" class="btn btn--ghost" id="btn-power-cancel" autofocus>Cancelar</button>
+        <button type="button" class="btn btn--danger" id="btn-power-confirm">Apagar TV</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MODAL 2: QR LAN Access Modal -->
+  <dialog class="modal" id="dialog-qr" closedby="any" aria-labelledby="dialog-qr-title">
+    <div class="modal__content">
+      <div class="modal__header">
+        <h2 class="modal__title" id="dialog-qr-title">Abrir en otro teléfono</h2>
+        <button type="button" class="icon-btn icon-btn--sm" data-close-dialog="dialog-qr" aria-label="Cerrar">✕</button>
+      </div>
+      <p class="modal__desc">Escanea este código QR desde cualquier dispositivo conectado al mismo Wi-Fi.</p>
+      <div class="qr-box" id="qr-svg-container" aria-label="Código QR de la dirección local">
+        <span class="helper-text">Generando QR…</span>
+      </div>
+      <div class="qr-url-row">
+        <code class="qr-url" id="qr-url-text">http://192.168.1.x:8090</code>
+        <button type="button" class="btn btn--ghost btn--sm" id="btn-copy-lan-url">Copiar</button>
+      </div>
+      <p class="helper-text" id="qr-tv-meta">Roku TV · Sin configurar</p>
+    </div>
+  </dialog>
+
+  <!-- MODAL 3: Deep-Link Launcher Modal -->
+  <dialog class="modal" id="dialog-deeplink" closedby="any" aria-labelledby="dialog-deeplink-title">
+    <div class="modal__content">
+      <div class="modal__header">
+        <h2 class="modal__title" id="dialog-deeplink-title">Enviar Enlace a la TV</h2>
+        <button type="button" class="icon-btn icon-btn--sm" data-close-dialog="dialog-deeplink" aria-label="Cerrar">✕</button>
+      </div>
+      <p class="modal__desc">Pega un enlace de YouTube, Netflix, Prime Video, Disney+ o Spotify. Si la TV duerme, la despertará automáticamente.</p>
+      <form id="form-deeplink" class="modal__form">
+        <input type="url" class="text-input" id="input-deeplink-url" placeholder="https://youtu.be/... o https://www.netflix.com/title/..." required>
+        <div class="modal__actions">
+          <button type="button" class="btn btn--ghost" data-close-dialog="dialog-deeplink">Cancelar</button>
+          <button type="submit" class="btn btn--primary" id="btn-deeplink-submit">Abrir en TV</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- MODAL 4: Custom Macro / Calibration Builder -->
+  <dialog class="modal" id="dialog-calibrate" closedby="any" aria-labelledby="dialog-calibrate-title">
+    <div class="modal__content">
+      <div class="modal__header">
+        <h2 class="modal__title" id="dialog-calibrate-title">Crear / Calibrar Macro</h2>
+        <button type="button" class="icon-btn icon-btn--sm" data-close-dialog="dialog-calibrate" aria-label="Cerrar">✕</button>
+      </div>
+      <p class="modal__desc">Usa <code>Tecla[:ms][xN]</code> (ej. <code>Info:850, Select:550, Leftx4:320, Info:300</code>) o pulsa las teclas en vivo mirando tu TV.</p>
+
+      <!-- Live Test & Record Key Bar -->
+      <div class="live-cal-section">
+        <div class="live-cal-header">
+          <span class="field-label">Prueba en vivo (envía a la TV y agrega paso):</span>
+          <div class="card__header-actions">
+            <button type="button" class="btn btn--danger btn--sm" id="btn-modal-record-remote">⏺ Grabar con D-Pad</button>
+            <button type="button" class="btn btn--ghost btn--sm" id="btn-cal-clear">Limpiar</button>
+          </div>
+        </div>
+        <div class="live-cal-bar" id="live-cal-bar" role="group" aria-label="Teclas de calibración en vivo">
+          <button type="button" class="live-cal-btn" data-cal-key="Info" data-cal-delay="850">✱ Info</button>
+          <button type="button" class="live-cal-btn" data-cal-key="Select" data-cal-delay="550">OK</button>
+          <button type="button" class="live-cal-btn" data-cal-key="Up" data-cal-delay="350">↑</button>
+          <button type="button" class="live-cal-btn" data-cal-key="Down" data-cal-delay="350">↓</button>
+          <button type="button" class="live-cal-btn" data-cal-key="Left" data-cal-delay="320">←</button>
+          <button type="button" class="live-cal-btn" data-cal-key="Right" data-cal-delay="320">→</button>
+          <button type="button" class="live-cal-btn" data-cal-key="Back" data-cal-delay="350">Atrás</button>
+        </div>
+      </div>
+
+      <form id="form-new-macro" class="modal__form">
+        <input type="hidden" id="input-macro-id" value="">
+        <label class="field-label">
+          <span>Nombre</span>
+          <input type="text" class="text-input" id="input-macro-name" placeholder="Ej. Brillo Noche (Más oscuro)" required>
+        </label>
+        <label class="field-label">
+          <span>Descripción</span>
+          <input type="text" class="text-input" id="input-macro-desc" placeholder="Abre menú * y ajusta brillo">
+        </label>
+        <label class="field-label">
+          <span>Secuencia de pasos (<code>Tecla[xN][:ms]</code>)</span>
+          <textarea class="text-input text-area" id="input-macro-steps" rows="3" placeholder="Info:850, Select:550, Leftx4:320, Info:300" required></textarea>
+        </label>
+        <label class="field-label">
+          <span>Retardo por defecto si no se especifica <code>:ms</code></span>
+          <input type="number" class="text-input" id="input-macro-delay" value="350" min="150" max="2000" step="50">
+        </label>
+        <label class="checkbox-label">
+          <input type="checkbox" id="input-macro-uses-info" checked>
+          <span>Requiere Guarda Anti-Home (usa tecla <code>Info *</code>)</span>
+        </label>
+        <div class="modal__actions">
+          <button type="button" class="btn btn--ghost" data-close-dialog="dialog-calibrate">Cancelar</button>
+          <button type="submit" class="btn btn--primary" id="btn-macro-save">Guardar Macro</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- MODAL 5: Initial Setup & Room Selector -->
+  <dialog class="modal" id="dialog-setup" closedby="any" aria-labelledby="dialog-setup-title">
+    <div class="modal__content">
+      <div class="modal__header">
+        <h2 class="modal__title" id="dialog-setup-title">Configuración Inicial de TV</h2>
+        <button type="button" class="icon-btn icon-btn--sm" data-close-dialog="dialog-setup" aria-label="Cerrar">✕</button>
+      </div>
+      <p class="modal__desc">Selecciona tu Roku TV en la red local e indica en qué habitación se encuentra.</p>
+
+      <div class="setup-section">
+        <div class="setup-section__head">
+          <span class="field-label">1. Buscar Roku TV en tu Wi-Fi</span>
+          <button type="button" class="btn btn--primary btn--sm" id="btn-setup-scan">🔍 Buscar TVs</button>
+        </div>
+        <div class="setup-devices" id="setup-devices-list">
+          <p class="empty-state">Pulsa <strong>Buscar TVs</strong> o ingresa la IP manualmente.</p>
+        </div>
+        <div class="setup-manual-row">
+          <input type="text" class="text-input" id="setup-manual-ip" placeholder="IP manual (ej. 192.168.1.100)" inputmode="decimal">
+          <button type="button" class="btn btn--ghost btn--sm" id="btn-setup-probe-ip">Probar IP</button>
+        </div>
+      </div>
+
+      <form id="form-setup-save" class="modal__form">
+        <input type="hidden" id="setup-serial" value="">
+        <input type="hidden" id="setup-friendly-name" value="">
+        <input type="hidden" id="setup-model-name" value="">
+
+        <label class="field-label">
+          <span>2. ¿En qué habitación está esta TV?</span>
+          <div class="room-chips" id="setup-room-chips" role="group" aria-label="Habitaciones sugeridas">
+            <button type="button" class="chip-btn" data-room="Sala">Sala</button>
+            <button type="button" class="chip-btn" data-room="Cuarto de estar">Cuarto de estar</button>
+            <button type="button" class="chip-btn" data-room="Recámara principal">Recámara principal</button>
+            <button type="button" class="chip-btn" data-room="Recámara">Recámara</button>
+            <button type="button" class="chip-btn" data-room="Comedor">Comedor</button>
+            <button type="button" class="chip-btn" data-room="Estudio">Estudio</button>
+          </div>
+          <input type="text" class="text-input" id="setup-room-input" placeholder="Ej. Cuarto de estar, Recámara..." required>
+        </label>
+
+        <div class="setup-grid-2">
+          <label class="field-label">
+            <span>IP de la TV</span>
+            <input type="text" class="text-input" id="setup-ip-input" placeholder="192.168.1.100" required>
+          </label>
+          <label class="field-label">
+            <span>MAC Wi-Fi (WoWLAN)</span>
+            <input type="text" class="text-input" id="setup-mac-input" placeholder="aa:bb:cc:dd:ee:ff">
+          </label>
+        </div>
+
+        <div class="modal__actions">
+          <button type="button" class="btn btn--ghost" data-close-dialog="dialog-setup">Cancelar</button>
+          <button type="submit" class="btn btn--primary" id="btn-setup-save">Guardar y continuar</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

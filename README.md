@@ -1,0 +1,127 @@
+# Roku TV Web Remote (`roku-web`)
+
+Control remoto web **ultraligero, instantáneo y sin dependencias externas** para **Roku TV** en red local, construido en **Rust (`axum 0.8` + `tokio`)** bajo **Vertical Slice Architecture (VSA)** y **RCA (*Rust Clean Architecture* + *Root Cause Analysis*)**, con interfaz **Dark OLED PWA** (*Mobile-First* + *Cockpit* de escritorio).
+
+---
+
+## Características Principales
+
+- **Setup Inicial + Selección de Habitación (`⚙`):**
+  - En el primer arranque detecta automáticamente si aún no hay TV configurada y abre el asistente.
+  - Escanea la red local (**SSDP `:1900` + ARP + barrido `/24:8060`**) o permite ingresar IP manual, valida en vivo que ECP esté en modo `permissive` y te deja elegir o escribir la habitación (*Sala*, *Cuarto de estar*, *Recámara*, etc.).
+- **Encendido y Apagado Discreto (*Smart Wake* WoWLAN):**
+  - Nunca usa `Power` toggle: envía `PowerOn` y `PowerOff` discretos (con diálogo de confirmación anti-accidentes).
+  - Despierta la TV desde reposo profundo enviando ráfagas **Magic Packet UDP (`:9` y `:7`)** a la MAC Wi-Fi y sondeando `/query/device-info`.
+- **Navegación Dual (D-Pad + Trackpad Gestual) y Watchdog `2.5 s`:**
+  - D-Pad táctil con desplazamiento continuo al mantener presionado protegido por **KeyHoldWatchdog** (corta automáticamente si el navegador pierde conexión).
+  - Trackpad gestual (*swipe*, toque = `OK`, doble toque = `Atrás`) y atajos de teclado físico en PC (`Flechas`, `Enter`, `Esc`/`Backspace`, `H`, `I`/`*`, `M`, `+`/`-`, `/`).
+- **Volumen Real `0–100%` (`/query/audio-device`):**
+  - Muestra el porcentaje exacto y estado `muted` en tiempo real mediante **Server-Sent Events (SSE)** y permite saltar a un volumen objetivo calculando $\Delta = V_{\text{obj}} - V_{\text{act}}$.
+- **Entradas HDMI/TV, Canales ATSC, Apps y *Deep-Linking*:**
+  - Normaliza nombres de entradas `tvin` (elimina `\u00a0` y desambigua puertos HDMI), muestra guía rápida para sintonizador digital **ATSC** (`tvinput.dtv`), cachea iconos locales (`WebP`/`PNG`), soporta **Favoritos (`★`)**, **Ocultar/Mostrar apps** y **Asistente "Eliminar en TV"**.
+  - Lanzador **Enviar Enlace a la TV** para URLs de YouTube, Netflix, Prime Video, Disney+ y Spotify.
+- **Teclado UTF-8 (`Lit_`) y Búsqueda Global:**
+  - Soporte completo para español (`ñ`, tildes, `¿¡`) mediante cola FIFO (`70 ms`/carácter) y macro de búsqueda global (`PowerOn → Search → 750 ms → Lit_`).
+- **Macros de Brillo / Imagen (`*`), Grabadora en Vivo y *Sleep Timer*:**
+  - Macros calibrables para menús `*` protegidas por **HomeScreenGuard** (bloquea `Info (*)` si la TV está en *Roku Home* para no mover ni borrar canales).
+  - Modo **`⏺ Grabar con control`** para grabar secuencias directamente usando el D-Pad o teclado de la app, más *Sleep Timer* corriendo en el servidor Tokio.
+- **Diagnóstico de Causa Raíz (RCA) en Vivo:**
+  - Errores tipados `{ code, layer, root_cause, evidence, remediation }` para diagnosticar `HTTP 403` (*ECP Limited*), cambios de IP por DHCP, aislamiento multicast SSDP o reposo profundo WoWLAN.
+
+---
+
+## Arquitectura (Vertical Slice + RCA)
+
+```mermaid
+flowchart TB
+    UI["Frontend www/ (HTML5 + CSS3 + ES2022 Modules · PWA)"] -->|"REST /api/* + SSE /api/events"| VSA
+    subgraph VSA["8 Vertical Slices en src/features/ (axum 0.8)"]
+        S1["discovery (Setup, Cascada 4 niveles, QR)"]
+        S2["power (Smart Wake WoWLAN + PowerOff)"]
+        S3["remote_input (D-Pad, Watchdog 2.5s, Lit_)"]
+        S4["audio (Telemetría 0-100% y Delta)"]
+        S5["apps_channels (Apps, HDMI, ATSC, Iconos, DeepLink)"]
+        S6["telemetry_sse (Poller 0-req-idle + Diffs SSE)"]
+        S7["macros_timers (Macros *, Guarda Home, SleepTimer)"]
+        S8["diagnostics_rca (Healthcheck + Bitácora RCA)"]
+    end
+    subgraph Core["Núcleo RCA en src/shared/"]
+        Ports["Ports (Traits async: EcpGateway, LanDiscoveryPort, WolPort, StoragePort, DiagnosticsPort)"]
+        Domain["Domain puro (RFC-1918 Guard, RemoteKey, VolumePlan, HomeScreenGuard, RootCauseCode)"]
+        Infra["Infra (reqwest HTTP/1.1 + roxmltree, socket2 SSDP/WoL, FileStorage atómico)"]
+        Ports --> Domain
+        Infra -.-> Ports
+    end
+    VSA --> Ports
+```
+
+### Estructura del Proyecto
+
+```text
+├── Cargo.toml                 # Dependencias puras Rust y perfil release optimizado
+├── .env.example               # Plantilla de variables de entorno (opcional)
+├── src/
+│   ├── main.rs                # Arranque CLI (--healthcheck), hidratación local, servidor HTTP
+│   ├── app_state.rs           # Estado compartido Arc<AppState> y tokens de cancelación
+│   ├── shared/
+│   │   ├── domain/            # Lógica pura de dominio y taxonomía RCA
+│   │   ├── ports/             # Traits desacoplados
+│   │   └── infra/             # Adaptadores HTTP ECP, SSDP/ARP, WoL, disco y bitácora RCA
+│   └── features/              # 8 rebanadas verticales autónomas (axum 0.8)
+└── www/                       # Frontend Vanilla ES2022 Modules + PWA (manifest + sw.js + PNG icons)
+```
+
+---
+
+## Requisito en tu Roku TV
+
+Para que el control completo (incluyendo volumen y teclas remotas) funcione sin `HTTP 403`:
+
+1. En tu Roku TV ve a **Configuración → Sistema → Configuración avanzada del sistema → Control por aplicaciones móviles**.
+2. Selecciona **Permisivo** (o *Habilitado*).
+3. *(Opcional para Wake-on-WLAN)* En **Sistema → Energía → Inicio rápido del televisor**, actívalo si deseas encenderla por red desde reposo.
+
+---
+
+## Cómo Ejecutar en Local
+
+### 1. Requisitos
+- **Rust (`1.80+`)** con `cargo`.
+  - *Nota en Windows GNU:* si usas el target `x86_64-pc-windows-gnullvm` con linker autocontenido (`rust-lld`), no necesitas instalar Visual Studio C++ Build Tools.
+
+### 2. Clonar y compilar
+
+```bash
+git clone https://github.com/victorB56/roku-tv-web-remote.git
+cd roku-tv-web-remote
+
+# Opcional: copiar variables de entorno (si no, el Setup Inicial te guía en el navegador)
+cp .env.example .env
+
+# Compilar y ejecutar
+cargo run --release
+```
+
+En Windows con `x86_64-pc-windows-gnullvm`:
+
+```powershell
+cargo run --target x86_64-pc-windows-gnullvm
+```
+
+### 3. Abrir en el navegador
+- **En la misma PC:** `http://127.0.0.1:8090` (instalable como PWA desde Chrome/Edge).
+- **Desde celulares en tu Wi-Fi:** abre la URL LAN mostrada en consola (o escanea el botón **QR** en la esquina superior derecha).
+
+> **Seguridad de Red:** El servidor valida estrictamente que toda IP destino pertenezca a rangos privados **RFC-1918** (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Todos los datos locales de tu TV (`data/device.json`, iconos y macros) permanecen excluidos de Git mediante `.gitignore`.
+
+---
+
+## Pruebas y Calidad
+
+```bash
+# Ejecutar suite completa de pruebas (dominio, infra y endpoints HTTP)
+cargo test
+
+# Linter estático estricto
+cargo clippy --all-targets -- -D warnings
+```
