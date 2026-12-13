@@ -270,7 +270,14 @@ function bootstrap() {
       store.setSseConnected(false);
     },
     onState(payload) {
-      if (payload) store.patchTv(payload);
+      if (!payload) return;
+      store.patchTv(payload);
+      if (payload.online) {
+        const cat = store.getState().catalog;
+        if (cat.inputs.length === 0 && cat.apps.length === 0) {
+          appsFeature.refresh();
+        }
+      }
     },
     onAudio(payload) {
       if (payload) store.patchAudio(payload);

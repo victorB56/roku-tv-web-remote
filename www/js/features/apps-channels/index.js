@@ -426,7 +426,10 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
           await loadChannels();
         }
       } catch (err) {
-        store.patchCatalog({ loaded: true });
+        const cur = store.getState().catalog;
+        if (cur.inputs.length > 0 || cur.apps.length > 0) {
+          store.patchCatalog({ loaded: true });
+        }
         if (err?.code === 'ECP_PERMISSION_LIMITED') {
           onRcaError(err);
         }

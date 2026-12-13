@@ -1,0 +1,7 @@
+target/
+data/
+.git/
+.env*
+certs/
+*_plan.md
+*.log

@@ -116,6 +116,27 @@ cargo run --target x86_64-pc-windows-gnullvm
 
 ---
 
+## Despliegue 24/7 con Docker
+
+Para ejecutar la aplicación de forma permanente en un servidor Linux de tu red local (con `network_mode: host` para descubrimiento **SSDP**, **Wake-on-WLAN** y acceso directo por LAN):
+
+### En el servidor Linux
+```bash
+docker compose up -d --build
+```
+- Persiste la configuración (`device.json`, `macros.json`, `hidden_apps.json` e iconos) en `./data:/app/data`.
+- Incluye `HEALTHCHECK` nativo (`roku-web --healthcheck`) y reinicio automático (`unless-stopped`).
+
+### Despliegue remoto desde Windows (PowerShell + SSH)
+1. Copia `.env.deploy.example` a `.env.deploy` y ajusta `DEPLOY_HOST` y `DEPLOY_DIR` (sin contraseñas; usa llave SSH pública).
+2. Ejecuta:
+```powershell
+.\scripts\deploy.ps1
+```
+El script empaqueta el proyecto excluyendo `target/`, `data/` y `.env*`, lo transfiere por SSH preservando los datos remotos, reconstruye el contenedor y valida `/api/health`.
+
+---
+
 ## Pruebas y Calidad
 
 ```bash
