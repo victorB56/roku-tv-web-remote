@@ -9,16 +9,42 @@ pub mod telemetry_sse;
 
 use std::sync::Arc;
 
+use axum::extract::Request;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::HeaderValue;
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::Router;
 use tower_http::services::ServeDir;
 
 use crate::app_state::AppState;
 
+/// Prevents browsers on plain LAN HTTP (where Service Workers do not register) from
+/// serving stale `.css`/`.js`/`.html` from heuristic HTTP cache after a deploy.
+async fn no_cache_static_shell(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_ascii_lowercase();
+    let is_shell_asset = path == "/"
+        || path.ends_with(".html")
+        || path.ends_with(".css")
+        || path.ends_with(".js")
+        || path.ends_with(".webmanifest");
+    let mut resp = next.run(req).await;
+    if is_shell_asset && !resp.headers().contains_key(CACHE_CONTROL) {
+        resp.headers_mut().insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("no-cache, must-revalidate"),
+        );
+    }
+    resp
+}
+
 /// Assembles the full axum 0.8 Router joining all 8 Vertical Slices,
 /// spawns the adaptive 0-req-idle `StatePoller`, and serves `www/` as fallback.
 pub fn build_router(state: Arc<AppState>) -> Router {
     telemetry_sse::spawn_state_poller(state.clone());
-    build_api_router(state.clone()).fallback_service(ServeDir::new(state.config.www_dir.clone()))
+    build_api_router(state.clone())
+        .fallback_service(ServeDir::new(state.config.www_dir.clone()))
+        .layer(middleware::from_fn(no_cache_static_shell))
 }
 
 /// Builds the API-only router without spawning background pollers (ideal for deterministic tests).

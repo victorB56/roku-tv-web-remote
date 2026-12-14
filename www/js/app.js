@@ -8,7 +8,7 @@ import { initKeyboardFeature } from './features/keyboard/index.js';
 import { initMacrosTimersFeature } from './features/macros-timers/index.js';
 import { initDiagnosticsFeature } from './features/diagnostics/index.js';
 import { initSetupFeature } from './features/setup/index.js';
-import { initEasyModeFeature } from './features/easy-mode/index.js';
+import { initEasyModeFeature } from './features/easy-mode/index.js?v=10';
 
 if ('serviceWorker' in navigator && window.isSecureContext) {
   window.addEventListener('load', () => {
