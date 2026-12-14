@@ -1292,13 +1292,25 @@ mod tests {
             .iter()
             .any(|m| m["id"] == "picture-night" && m["name"] != "Brillo Noche Calibrado"));
 
-        // Deleting builtin returns 400
+        // Deleting builtin now succeeds (Fase 7.3)
         let resp = client
             .delete(format!("{base}/api/macros/picture-night"))
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert_eq!(body["deleted_id"], "picture-night");
+
+        // Verify deleted builtin stays gone on GET /api/macros
+        let resp = client.get(format!("{base}/api/macros")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert!(!body["macros"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "picture-night"));
 
         // Deleting custom succeeds
         let resp = client
@@ -2189,5 +2201,350 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
         assert_eq!(body["code"], "FEATURE_UNSUPPORTED_FOR_DEVICE");
+    }
+
+    #[tokio::test]
+    async fn app_order_put_sort_reset_per_device_isolation_and_setup_save_preservation() {
+        let (state, _, _) = make_test_state();
+        let (base, client) = spawn_test_server(state).await;
+
+        // 1. Save Roku TV in Recámara
+        let resp = client
+            .post(format!("{base}/api/setup/save"))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "kind": "roku_ecp",
+                    "ip": "192.168.1.100",
+                    "room": "Recámara"
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let roku_save: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        let roku_id = roku_save["active_device_id"].as_str().unwrap().to_string();
+
+        // 2. Save Fire TV in Sala (becomes active, has Netflix & YouTube in MockFireTv)
+        let resp = client
+            .post(format!("{base}/api/setup/save"))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "kind": "fire_tv",
+                    "ip": "192.168.1.105",
+                    "room": "Sala",
+                    "firetv_config": {
+                        "protocol_mode": "lightning_pin",
+                        "client_token": "TOK_SALA",
+                        "wall_power_confirmed": true
+                    }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ftv_save: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        let ftv_id = ftv_save["active_device_id"].as_str().unwrap().to_string();
+
+        // 3. PUT /api/apps/order on Fire TV with whitespace, empties, and duplicates
+        let resp = client
+            .put(format!("{base}/api/apps/order"))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "order": [
+                        "  com.amazon.firetv.youtube ",
+                        "",
+                        "com.netflix.ninja",
+                        "com.amazon.firetv.youtube"
+                    ]
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(
+            body["order"],
+            json!(["com.amazon.firetv.youtube", "com.netflix.ninja"])
+        );
+
+        // 4. GET /api/apps on Fire TV returns YouTube before Netflix + app_order
+        let resp = client.get(format!("{base}/api/apps")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert_eq!(
+            body["app_order"],
+            json!(["com.amazon.firetv.youtube", "com.netflix.ninja"])
+        );
+        let app_ids: Vec<&str> = body["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(app_ids, vec!["com.amazon.firetv.youtube", "com.netflix.ninja"]);
+
+        // 5. Per-device isolation: Roku TV still has empty app_order
+        let resp = client
+            .get(format!("{base}/api/apps?device_id={roku_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert_eq!(body["app_order"], json!([]));
+
+        // 6. Updating Fire TV room via POST /api/setup/save preserves app_order
+        let resp = client
+            .post(format!("{base}/api/setup/save"))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "id": ftv_id,
+                    "kind": "fire_tv",
+                    "ip": "192.168.1.105",
+                    "room": "Sala Principal"
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = client.get(format!("{base}/api/apps")).send().await.unwrap();
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert_eq!(
+            body["app_order"],
+            json!(["com.amazon.firetv.youtube", "com.netflix.ninja"])
+        );
+
+        // 7. Resetting with [] clears app_order and restores A-Z order (Netflix before YouTube)
+        let resp = client
+            .put(format!("{base}/api/apps/order"))
+            .header("content-type", "application/json")
+            .body(json!({ "order": [] }).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert_eq!(body["order"], json!([]));
+
+        let resp = client.get(format!("{base}/api/apps")).send().await.unwrap();
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert_eq!(body["app_order"], json!([]));
+        let app_ids: Vec<&str> = body["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(app_ids, vec!["com.netflix.ninja", "com.amazon.firetv.youtube"]);
+    }
+
+    #[tokio::test]
+    async fn delete_active_device_cancels_controls_switches_and_handles_zero_devices() {
+        use tokio_util::sync::CancellationToken;
+
+        let (state, _, _) = make_test_state();
+        let mut sse_rx = state.sse_tx.subscribe();
+        let (base, client) = spawn_test_server(state.clone()).await;
+
+        // 1. Save Roku TV and Fire TV (Fire TV becomes active)
+        let resp = client
+            .post(format!("{base}/api/setup/save"))
+            .header("content-type", "application/json")
+            .body(json!({"kind": "roku_ecp", "ip": "192.168.1.100", "room": "Recámara"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        let roku_id = serde_json::from_str::<Value>(&resp.text().await.unwrap()).unwrap()
+            ["active_device_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let resp = client
+            .post(format!("{base}/api/setup/save"))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "kind": "fire_tv",
+                    "ip": "192.168.1.105",
+                    "room": "Sala",
+                    "firetv_config": { "client_token": "TOK_SALA" }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        let ftv_id = serde_json::from_str::<Value>(&resp.text().await.unwrap()).unwrap()
+            ["active_device_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Arm sleep timer + simulate active volume_cancel, macro_cancel, and key_hold on active Fire TV
+        let _ = client
+            .post(format!("{base}/api/sleep-timer"))
+            .header("content-type", "application/json")
+            .body(json!({"minutes": 15}).to_string())
+            .send()
+            .await
+            .unwrap();
+
+        let vol_tok = CancellationToken::new();
+        let mac_tok = CancellationToken::new();
+        let hold_tok = CancellationToken::new();
+        *state.volume_cancel.lock().await = Some(vol_tok.clone());
+        *state.macro_cancel.lock().await = Some(mac_tok.clone());
+        *state.running_macro_id.write().await = Some("picture-night".to_string());
+        {
+            let mut hold = state.key_hold.lock().await;
+            hold.device_id = Some(ftv_id.clone());
+            hold.held_key = Some(crate::shared::domain::remote_keys::RemoteKey::Down);
+            hold.cancel_token = Some(hold_tok.clone());
+        }
+
+        // Drain earlier SSE events
+        while sse_rx.try_recv().is_ok() {}
+
+        // 2. Delete active Fire TV -> switches to Roku TV and cancels all in-flight controls
+        let resp = client
+            .delete(format!("{base}/api/devices/{ftv_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert_eq!(body["deleted_id"], ftv_id);
+        assert_eq!(body["active_device_id"], roku_id);
+        assert_eq!(body["devices"].as_array().unwrap().len(), 1);
+
+        assert!(vol_tok.is_cancelled());
+        assert!(mac_tok.is_cancelled());
+        assert!(hold_tok.is_cancelled());
+        assert!(state.running_macro_id.read().await.is_none());
+        assert!(state.key_hold.lock().await.held_key.is_none());
+
+        // 3. Delete last remaining device (Roku TV) -> 0 devices, active_device_id: null
+        while sse_rx.try_recv().is_ok() {}
+        let resp = client
+            .delete(format!("{base}/api/devices/{roku_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert_eq!(body["deleted_id"], roku_id);
+        assert!(body["active_device_id"].is_null());
+        assert!(body["devices"].as_array().unwrap().is_empty());
+
+        // Verify persisted storage has devices: [], active_device_id: None
+        let persisted = state.storage.load_devices_file().await.unwrap().unwrap();
+        assert!(persisted.devices.is_empty());
+        assert_eq!(persisted.active_device_id, None);
+
+        // Verify clean SSE events emitted without panic
+        let mut events = Vec::new();
+        while let Ok(ev) = sse_rx.try_recv() {
+            events.push(ev.event);
+        }
+        assert!(events.contains(&"devices".to_string()));
+        assert!(events.contains(&"state".to_string()));
+        assert!(events.contains(&"audio".to_string()));
+        assert!(events.contains(&"timer".to_string()));
+    }
+
+    #[tokio::test]
+    async fn delete_all_macros_respects_empty_list_and_reset_restores_defaults_keeping_custom() {
+        use tokio_util::sync::CancellationToken;
+
+        let (state, _, _) = make_test_state();
+        let (base, client) = spawn_test_server(state.clone()).await;
+
+        // 1. Seeded macros exist initially
+        let resp = client.get(format!("{base}/api/macros")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        let initial_ids: Vec<String> = body["macros"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect();
+        assert!(initial_ids.len() >= 4);
+
+        // Simulate the first builtin macro running when deleted -> cancels token & clears running_macro_id
+        let running_tok = CancellationToken::new();
+        *state.macro_cancel.lock().await = Some(running_tok.clone());
+        *state.running_macro_id.write().await = Some(initial_ids[0].clone());
+
+        // 2. Delete every macro (all builtins)
+        for id in &initial_ids {
+            let resp = client
+                .delete(format!("{base}/api/macros/{id}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        assert!(running_tok.is_cancelled());
+        assert!(state.running_macro_id.read().await.is_none());
+
+        // 3. Subsequent GET /api/macros MUST return [] (no auto-reseed)
+        let resp = client.get(format!("{base}/api/macros")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert!(body["macros"].as_array().unwrap().is_empty());
+
+        // 4. Add a custom macro while list is empty
+        let resp = client
+            .post(format!("{base}/api/macros"))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "id": "custom-keep",
+                    "name": "Mi Macro Personal",
+                    "description": "Debe sobrevivir reset",
+                    "steps": [{ "key": "Home", "delay_ms": 100, "repeat": 1 }]
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 5. POST /api/macros/reset restores all builtins AND keeps custom-keep
+        let resp = client
+            .post(format!("{base}/api/macros/reset"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        let restored = body["macros"].as_array().unwrap();
+        assert!(restored.len() > initial_ids.len());
+        assert!(restored
+            .iter()
+            .any(|m| m["id"] == "custom-keep" && m["builtin"] == false));
+        for id in &initial_ids {
+            assert!(
+                restored.iter().any(|m| m["id"] == id.as_str() && m["builtin"] == true),
+                "expected builtin {id} to be restored"
+            );
+        }
     }
 }

@@ -373,6 +373,10 @@ export class WebProxyTransport extends RokuTransport {
     return this.#request('PUT', '/api/hidden-apps', { hidden: hiddenIds });
   }
 
+  saveAppOrder(order) {
+    return this.#request('PUT', '/api/apps/order', { order });
+  }
+
   // 6. Telemetry SSE
   subscribeEvents(handlers = {}) {
     const source = new EventSource(`${this.baseUrl}/api/events`);

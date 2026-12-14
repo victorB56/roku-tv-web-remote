@@ -1,4 +1,4 @@
-import { haptic, showToast, formatActiveChannel } from '../../shared/store.js';
+import { haptic, showToast, formatActiveChannel, sortAppsCatalog } from '../../shared/store.js';
 import { openModal } from '../../shared/dialog.js';
 
 /**
@@ -16,6 +16,10 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
   const searchInput = document.getElementById('apps-search-input');
   const favFilterBtn = document.getElementById('btn-filter-favorites');
   const hiddenFilterBtn = document.getElementById('btn-filter-hidden');
+  const btnAppsReorder = document.getElementById('btn-apps-reorder');
+  const appsReorderBar = document.getElementById('apps-reorder-bar');
+  const btnAppsOrderReset = document.getElementById('btn-apps-order-reset');
+  const btnAppsOrderDone = document.getElementById('btn-apps-order-done');
 
   const uninstallBar = document.getElementById('uninstall-guide-bar');
   const uninstallTitle = document.getElementById('uninstall-guide-title');
@@ -31,6 +35,8 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
   let searchTerm = '';
   let onlyFavorites = false;
   let showHiddenMode = false;
+  let reorderMode = false;
+  let draggedAppId = null;
   let channelsLoaded = false;
 
   const getCapabilities = () => store.getState().tv.capabilities || {};
@@ -242,9 +248,55 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
     store.setUninstallGuide(null);
   });
 
+  const setReorderMode = (enabled) => {
+    reorderMode = Boolean(enabled);
+    draggedAppId = null;
+
+    if (reorderMode) {
+      searchTerm = '';
+      onlyFavorites = false;
+      showHiddenMode = false;
+      if (searchInput) searchInput.value = '';
+      if (favFilterBtn) favFilterBtn.setAttribute('aria-pressed', 'false');
+      if (hiddenFilterBtn) hiddenFilterBtn.setAttribute('aria-pressed', 'false');
+    }
+
+    if (searchInput) searchInput.disabled = reorderMode;
+    if (favFilterBtn) favFilterBtn.disabled = reorderMode;
+    if (hiddenFilterBtn) hiddenFilterBtn.disabled = reorderMode;
+    if (btnAppsReorder) {
+      btnAppsReorder.setAttribute('aria-pressed', String(reorderMode));
+      btnAppsReorder.classList.toggle('is-active', reorderMode);
+    }
+    if (appsReorderBar) appsReorderBar.hidden = !reorderMode;
+    if (appsGrid) appsGrid.classList.toggle('is-reorder-mode', reorderMode);
+
+    renderApps();
+  };
+
+  const commitOrder = async (nextVisibleIds) => {
+    if (!Array.isArray(nextVisibleIds) || !nextVisibleIds.length) return;
+    haptic(10);
+    const { apps, favorites } = store.getState().catalog;
+    const reorderedApps = sortAppsCatalog(apps, { favorites, appOrder: nextVisibleIds });
+    store.patchCatalog({
+      app_order: nextVisibleIds,
+      apps: reorderedApps,
+    });
+
+    try {
+      const res = await transport.saveAppOrder(nextVisibleIds);
+      if (Array.isArray(res?.order)) {
+        store.patchCatalog({ app_order: res.order });
+      }
+    } catch (err) {
+      onRcaError(err);
+    }
+  };
+
   const renderApps = () => {
     if (!appsGrid) return;
-    const { apps, favorites, hidden, loaded } = store.getState().catalog;
+    const { apps, favorites, hidden, app_order, loaded } = store.getState().catalog;
     const activeId = store.getState().tv.active_app?.id;
     const favSet = new Set(favorites);
     const hiddenSet = new Set(hidden);
@@ -257,25 +309,27 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
 
     if (!loaded) return;
 
-    const query = searchTerm.trim().toLowerCase();
-    const filtered = apps
-      .filter((app) => {
-        const isHidden = hiddenSet.has(app.id) || Boolean(app.hidden);
-        if (showHiddenMode) {
-          if (!isHidden) return false;
-        } else if (isHidden) {
-          return false;
-        }
-        if (onlyFavorites && !favSet.has(app.id) && !app.favorite) return false;
-        if (query && !app.name.toLowerCase().includes(query)) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        const aFav = favSet.has(a.id) || a.favorite ? 1 : 0;
-        const bFav = favSet.has(b.id) || b.favorite ? 1 : 0;
-        if (aFav !== bFav) return bFav - aFav;
-        return a.name.localeCompare(b.name, 'es');
-      });
+    const query = reorderMode ? '' : searchTerm.trim().toLowerCase();
+    const visibleRaw = apps.filter((app) => {
+      const isHidden = hiddenSet.has(app.id) || Boolean(app.hidden);
+      if (reorderMode) {
+        return !isHidden;
+      }
+      if (showHiddenMode) {
+        if (!isHidden) return false;
+      } else if (isHidden) {
+        return false;
+      }
+      if (onlyFavorites && !favSet.has(app.id) && !app.favorite) return false;
+      if (query && !app.name.toLowerCase().includes(query)) return false;
+      return true;
+    });
+
+    const filtered = sortAppsCatalog(visibleRaw, {
+      favorites,
+      appOrder: app_order,
+    });
+    const visibleIds = filtered.map((a) => a.id);
 
     if (appsCount) appsCount.textContent = String(filtered.length);
 
@@ -287,11 +341,52 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
     }
 
     appsGrid.replaceChildren();
-    for (const app of filtered) {
+    filtered.forEach((app, idx) => {
       const isFav = favSet.has(app.id) || Boolean(app.favorite);
       const isHidden = hiddenSet.has(app.id) || Boolean(app.hidden);
       const card = document.createElement('article');
       card.className = `app-card${activeId === app.id ? ' is-active' : ''}${isHidden ? ' is-hidden-item' : ''}`;
+      card.dataset.appId = app.id;
+
+      if (reorderMode) {
+        card.draggable = true;
+        card.addEventListener('dragstart', (event) => {
+          draggedAppId = app.id;
+          card.classList.add('is-dragging');
+          if (event.dataTransfer) {
+            event.dataTransfer.effectAllowed = 'move';
+            event.dataTransfer.setData('text/plain', app.id);
+          }
+        });
+        card.addEventListener('dragover', (event) => {
+          event.preventDefault();
+          if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+          if (draggedAppId && draggedAppId !== app.id) {
+            card.classList.add('is-drag-over');
+          }
+        });
+        card.addEventListener('dragleave', () => {
+          card.classList.remove('is-drag-over');
+        });
+        card.addEventListener('drop', (event) => {
+          event.preventDefault();
+          card.classList.remove('is-drag-over');
+          const sourceId = draggedAppId || event.dataTransfer?.getData('text/plain');
+          if (!sourceId || sourceId === app.id) return;
+          const fromIdx = visibleIds.indexOf(sourceId);
+          const toIdx = visibleIds.indexOf(app.id);
+          if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
+          const nextIds = [...visibleIds];
+          const [moved] = nextIds.splice(fromIdx, 1);
+          nextIds.splice(toIdx, 0, moved);
+          commitOrder(nextIds);
+        });
+        card.addEventListener('dragend', () => {
+          draggedAppId = null;
+          card.classList.remove('is-dragging');
+          appsGrid.querySelectorAll('.is-drag-over').forEach((el) => el.classList.remove('is-drag-over'));
+        });
+      }
 
       const launchBtn = document.createElement('button');
       launchBtn.type = 'button';
@@ -303,6 +398,7 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
       img.alt = app.name;
       img.loading = 'lazy';
       img.decoding = 'async';
+      img.draggable = false;
       img.addEventListener('error', () => {
         const fb = document.createElement('div');
         fb.className = 'app-card__fallback';
@@ -321,6 +417,7 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
 
       launchBtn.append(img, label);
       launchBtn.addEventListener('click', async () => {
+        if (reorderMode) return;
         haptic(12);
         showToast(`Abriendo ${app.name}…`);
         try {
@@ -344,7 +441,45 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
       const footer = document.createElement('div');
       footer.className = 'app-card__footer';
 
-      if (isHidden) {
+      if (reorderMode) {
+        const orderBadge = document.createElement('span');
+        orderBadge.className = 'app-card__order-badge';
+        orderBadge.setAttribute('aria-label', `Posición ${idx + 1}`);
+        orderBadge.textContent = `#${idx + 1}`;
+        card.appendChild(orderBadge);
+
+        const moveLeftBtn = document.createElement('button');
+        moveLeftBtn.type = 'button';
+        moveLeftBtn.className = 'app-card__move-btn';
+        moveLeftBtn.setAttribute('aria-label', `Mover ${app.name} a la posición ${idx}`);
+        moveLeftBtn.title = 'Mover atrás';
+        moveLeftBtn.textContent = '←';
+        moveLeftBtn.disabled = idx === 0;
+        moveLeftBtn.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (idx <= 0) return;
+          const nextIds = [...visibleIds];
+          [nextIds[idx - 1], nextIds[idx]] = [nextIds[idx], nextIds[idx - 1]];
+          commitOrder(nextIds);
+        });
+
+        const moveRightBtn = document.createElement('button');
+        moveRightBtn.type = 'button';
+        moveRightBtn.className = 'app-card__move-btn';
+        moveRightBtn.setAttribute('aria-label', `Mover ${app.name} a la posición ${idx + 2}`);
+        moveRightBtn.title = 'Mover adelante';
+        moveRightBtn.textContent = '→';
+        moveRightBtn.disabled = idx === filtered.length - 1;
+        moveRightBtn.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (idx >= filtered.length - 1) return;
+          const nextIds = [...visibleIds];
+          [nextIds[idx], nextIds[idx + 1]] = [nextIds[idx + 1], nextIds[idx]];
+          commitOrder(nextIds);
+        });
+
+        footer.append(moveLeftBtn, moveRightBtn);
+      } else if (isHidden) {
         const restoreBtn = document.createElement('button');
         restoreBtn.type = 'button';
         restoreBtn.className = 'app-card__mini-btn app-card__mini-btn--restore';
@@ -382,7 +517,7 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
 
       card.append(launchBtn, favBtn, footer);
       appsGrid.appendChild(card);
-    }
+    });
   };
 
   // Search, Favorites & Hidden filter
@@ -400,6 +535,28 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
   hiddenFilterBtn?.addEventListener('click', () => {
     showHiddenMode = !showHiddenMode;
     renderApps();
+  });
+
+  btnAppsReorder?.addEventListener('click', () => {
+    haptic(10);
+    setReorderMode(!reorderMode);
+  });
+
+  btnAppsOrderDone?.addEventListener('click', () => {
+    haptic(12);
+    setReorderMode(false);
+    showToast('Orden de apps guardado');
+  });
+
+  btnAppsOrderReset?.addEventListener('click', async () => {
+    haptic(12);
+    try {
+      await transport.saveAppOrder([]);
+      store.patchCatalog({ app_order: [] });
+      showToast('Orden restablecido a A–Z');
+    } catch (err) {
+      onRcaError(err);
+    }
   });
 
   // Deep-Link modal
@@ -467,6 +624,7 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
             apps: data.apps || [],
             favorites: data.favorites || [],
             hidden: data.hidden || [],
+            app_order: data.app_order || [],
             channels: getCapabilities().supports_atsc_channels === false ? [] : store.getState().catalog.channels,
             loaded: true,
           });

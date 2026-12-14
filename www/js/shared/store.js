@@ -71,6 +71,7 @@ export class Store {
         apps: [],
         favorites: [],
         hidden: [],
+        app_order: [],
         channels: [],
         loaded: false,
       },
@@ -352,4 +353,38 @@ export function formatActiveChannel(ch) {
     return num || name || (ch.id != null ? String(ch.id).trim() : '');
   }
   return '';
+}
+
+/**
+ * Sorts an app list respecting custom per-TV `app_order` (Fase 7.1).
+ * - If `appOrder.length > 0`: apps in `appOrder` appear first in that exact order,
+ *   followed by any newly installed/unlisted apps sorted A-Z ('es', tie-break by id).
+ * - If `appOrder.length === 0`: favorites first, then A-Z ('es').
+ */
+export function sortAppsCatalog(apps, { favorites = [], appOrder = [] } = {}) {
+  const list = Array.isArray(apps) ? [...apps] : [];
+  const orderList = Array.isArray(appOrder) ? appOrder : [];
+
+  if (orderList.length > 0) {
+    const orderMap = new Map();
+    orderList.forEach((id, idx) => {
+      if (!orderMap.has(id)) orderMap.set(id, idx);
+    });
+    return list.sort((a, b) => {
+      const aPos = orderMap.has(a.id) ? orderMap.get(a.id) : Number.MAX_SAFE_INTEGER;
+      const bPos = orderMap.has(b.id) ? orderMap.get(b.id) : Number.MAX_SAFE_INTEGER;
+      if (aPos !== bPos) return aPos - bPos;
+      const cmp = String(a.name || '').localeCompare(String(b.name || ''), 'es');
+      if (cmp !== 0) return cmp;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+  }
+
+  const favSet = new Set(favorites || []);
+  return list.sort((a, b) => {
+    const aFav = favSet.has(a.id) || a.favorite ? 1 : 0;
+    const bFav = favSet.has(b.id) || b.favorite ? 1 : 0;
+    if (aFav !== bFav) return bFav - aFav;
+    return String(a.name || '').localeCompare(String(b.name || ''), 'es');
+  });
 }

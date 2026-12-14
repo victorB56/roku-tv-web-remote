@@ -149,7 +149,7 @@ pub struct SleepTimerResponse {
 
 async fn load_or_seed_macros(state: &AppState) -> Vec<MacroDefinition> {
     match state.storage.load_macros().await {
-        Ok(Some(mut list)) if !list.is_empty() => {
+        Ok(Some(mut list)) => {
             let seeds = default_seed_macros();
             let mut migrated = false;
             for item in &mut list {
@@ -305,12 +305,16 @@ async fn delete_macro(
         .position(|m| m.id == id)
         .ok_or_else(|| AppError::from(DiagnosticIncident::macro_not_found(&id)))?;
 
-    if list[pos].builtin {
-        return Err(DiagnosticIncident::invalid_request(
-            format!("La macro builtin '{id}' no puede eliminarse."),
-            "Puedes calibrarla con POST /api/macros o restaurar valores de fábrica con POST /api/macros/reset.",
-        )
-        .into());
+    // If the deleted macro is currently executing, cancel it cleanly
+    let is_running = state.running_macro_id.read().await.as_deref() == Some(id.as_str());
+    if is_running {
+        if let Some(tok) = state.macro_cancel.lock().await.take() {
+            tok.cancel();
+        }
+        let mut running = state.running_macro_id.write().await;
+        if running.as_deref() == Some(id.as_str()) {
+            *running = None;
+        }
     }
 
     list.remove(pos);

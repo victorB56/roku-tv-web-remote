@@ -296,6 +296,18 @@ async fn delete_device(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<DeleteDeviceResponse>, AppError> {
+    // Verify existence before cancelling active controls so deleting a missing ID is a pure 404
+    let exists = state.registry.read().await.get(&id).is_some();
+    if !exists {
+        return Err(DiagnosticIncident::device_not_found(format!(
+            "No existe ningún dispositivo registrado con id '{id}'."
+        ))
+        .into());
+    }
+
+    // Cancel any in-flight volume ramp, macro, or held key before removing the device
+    state.cancel_in_flight_controls().await;
+
     // Cancel any per-device sleep timer before deleting
     {
         let mut timers = state.sleep_timers.lock().await;
@@ -1455,6 +1467,7 @@ async fn finalize_roku_discovery(
                 webos_config: None,
                 favorites: Vec::new(),
                 hidden_apps: Vec::new(),
+                app_order: Vec::new(),
                 device_info: Some(info.clone()),
                 firetv_status: None,
                 firetv_adb_state: None,
@@ -2253,6 +2266,10 @@ async fn post_setup_save(
             hidden_apps: existing_prev
                 .as_ref()
                 .map(|p| p.hidden_apps.clone())
+                .unwrap_or_default(),
+            app_order: existing_prev
+                .as_ref()
+                .map(|p| p.app_order.clone())
                 .unwrap_or_default(),
             device_info: live_roku,
             firetv_status: live_ftv_status,

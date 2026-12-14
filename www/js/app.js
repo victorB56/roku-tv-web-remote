@@ -1,6 +1,6 @@
 import { WebProxyTransport } from './shared/transport/WebProxyTransport.js';
 import { Store, haptic, showToast, formatActiveChannel } from './shared/store.js';
-import { initDialogs, openModal } from './shared/dialog.js';
+import { initDialogs, openModal, confirmDelete } from './shared/dialog.js';
 import { initRemoteFeature } from './features/remote/index.js';
 import { initAudioFeature } from './features/audio/index.js';
 import { initAppsChannelsFeature } from './features/apps-channels/index.js';
@@ -8,6 +8,7 @@ import { initKeyboardFeature } from './features/keyboard/index.js';
 import { initMacrosTimersFeature } from './features/macros-timers/index.js';
 import { initDiagnosticsFeature } from './features/diagnostics/index.js';
 import { initSetupFeature } from './features/setup/index.js';
+import { initEasyModeFeature } from './features/easy-mode/index.js';
 
 if ('serviceWorker' in navigator && window.isSecureContext) {
   window.addEventListener('load', () => {
@@ -242,7 +243,44 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
         }
       });
 
-      switcherList.appendChild(btn);
+      const roomLabel = dev.room || 'Sin habitación';
+      const nameLabel = dev.friendly_name || dev.ip || dev.id;
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'device-switcher__delete-btn';
+      delBtn.setAttribute('aria-label', `Eliminar ${roomLabel} (${nameLabel})`);
+      delBtn.title = 'Eliminar esta TV';
+      delBtn.textContent = '🗑';
+      delBtn.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        haptic(12);
+        closeSwitcher();
+        const confirmed = await confirmDelete({
+          title: `¿Eliminar "${roomLabel}"?`,
+          description: `Se quitará "${nameLabel}" (${roomLabel}) de tu Hub. Podrás volver a vincularla cuando quieras.`,
+          confirmLabel: 'Eliminar TV',
+        });
+        if (!confirmed) return;
+        try {
+          const res = await transport.deleteDevice(dev.id);
+          if (res?.devices) {
+            store.setDevices(res);
+          }
+          showToast('TV eliminada');
+          if (!res?.devices?.length) {
+            onAddTv?.();
+          } else {
+            onDeviceActivated?.();
+          }
+        } catch (err) {
+          onRcaError(err);
+        }
+      });
+
+      const row = document.createElement('div');
+      row.className = 'device-switcher__row';
+      row.append(btn, delBtn);
+      switcherList.appendChild(row);
     }
 
     // Also render the always-visible 1-tap Quick Device Switcher Bar
@@ -484,7 +522,7 @@ function bootstrap() {
   let setupFeature = null;
 
   const refreshActiveDeviceSlices = () => {
-    store.patchCatalog({ inputs: [], apps: [], channels: [], loaded: false });
+    store.patchCatalog({ inputs: [], apps: [], app_order: [], channels: [], loaded: false });
     store.patchMacros({ loaded: false });
     audioFeature.refresh();
     appsFeature.refresh();
@@ -527,6 +565,12 @@ function bootstrap() {
     store,
     onRcaError,
     onSaved: () => refreshActiveDeviceSlices(),
+  });
+  initEasyModeFeature({
+    transport,
+    store,
+    onRcaError,
+    onDeviceActivated: () => refreshActiveDeviceSlices(),
   });
 
   tabController = initTabs((tabId) => {

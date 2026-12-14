@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/deeplink", post(post_deeplink))
         .route("/api/favorites", put(put_favorites))
         .route("/api/hidden-apps", put(put_hidden_apps))
+        .route("/api/apps/order", put(put_app_order))
 }
 
 #[derive(Debug, Serialize)]
@@ -55,6 +57,7 @@ pub struct AppsCatalogResponse {
     pub apps: Vec<AppItemDto>,
     pub favorites: Vec<String>,
     pub hidden: Vec<String>,
+    pub app_order: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -116,6 +119,42 @@ pub struct HiddenAppsRequest {
 pub struct HiddenAppsResponse {
     pub ok: bool,
     pub hidden: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AppOrderRequest {
+    pub order: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AppOrderResponse {
+    pub ok: bool,
+    pub order: Vec<String>,
+}
+
+/// Sorts `apps` by custom `app_order` index first, then appends unlisted apps alphabetically
+/// (case-insensitive by `name`, tie-breaking by `id`).
+pub fn sort_apps_with_order(apps: &mut [AppItemDto], app_order: &[String]) {
+    let mut order_index: HashMap<&str, usize> = HashMap::with_capacity(app_order.len());
+    for (idx, id) in app_order.iter().enumerate() {
+        order_index.entry(id.as_str()).or_insert(idx);
+    }
+
+    apps.sort_by(|a, b| {
+        match (
+            order_index.get(a.id.as_str()),
+            order_index.get(b.id.as_str()),
+        ) {
+            (Some(ia), Some(ib)) => ia.cmp(ib),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => a
+                .name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id)),
+        }
+    });
 }
 
 pub fn firetv_package_for_provider(provider: &str) -> Option<&'static str> {
@@ -250,6 +289,7 @@ async fn get_apps(
 
     let favorites = dev.favorites.clone();
     let hidden = dev.hidden_apps.clone();
+    let app_order = dev.app_order.clone();
     let fav_set: HashSet<&str> = favorites.iter().map(String::as_str).collect();
     let hidden_set: HashSet<&str> = hidden.iter().map(String::as_str).collect();
 
@@ -298,11 +338,14 @@ async fn get_apps(
                 }
             }
 
+            sort_apps_with_order(&mut apps, &app_order);
+
             Ok(Json(AppsCatalogResponse {
                 inputs,
                 apps,
                 favorites,
                 hidden,
+                app_order,
             }))
         }
         DeviceKind::FireTv => {
@@ -342,11 +385,14 @@ async fn get_apps(
                 });
             }
 
+            sort_apps_with_order(&mut apps, &app_order);
+
             Ok(Json(AppsCatalogResponse {
                 inputs: Vec::new(),
                 apps,
                 favorites,
                 hidden,
+                app_order,
             }))
         }
         DeviceKind::LgWebOs => {
@@ -462,11 +508,14 @@ async fn get_apps(
                 });
             }
 
+            sort_apps_with_order(&mut apps, &app_order);
+
             Ok(Json(AppsCatalogResponse {
                 inputs,
                 apps,
                 favorites,
                 hidden,
+                app_order,
             }))
         }
     }
@@ -1018,4 +1067,78 @@ async fn put_hidden_apps(
         ok: true,
         hidden: deduped,
     }))
+}
+
+async fn put_app_order(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DeviceQuery>,
+    Json(req): Json<AppOrderRequest>,
+) -> Result<Json<AppOrderResponse>, AppError> {
+    let mut seen = HashSet::new();
+    let deduped: Vec<String> = req
+        .order
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+
+    {
+        let mut reg = state.registry.write().await;
+        if let Some(dev) = reg.resolve_mut(query.device_id.as_deref()) {
+            dev.app_order = deduped.clone();
+        }
+    }
+    state.persist_registry().await?;
+
+    Ok(Json(AppOrderResponse {
+        ok: true,
+        order: deduped,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_app(id: &str, name: &str) -> AppItemDto {
+        AppItemDto {
+            id: id.to_string(),
+            name: name.to_string(),
+            item_type: "appl".to_string(),
+            version: None,
+            icon_url: format!("/api/icons/{id}"),
+            favorite: false,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn sort_apps_with_order_places_listed_first_and_unlisted_alphabetically() {
+        let mut apps = vec![
+            mk_app("837", "YouTube"),
+            mk_app("12", "Netflix"),
+            mk_app("291097", "Disney+"),
+            mk_app("13", "prime video"),
+            mk_app("500", "Apple TV"),
+        ];
+        let order = vec!["837".to_string(), "291097".to_string()];
+        sort_apps_with_order(&mut apps, &order);
+
+        let ids: Vec<&str> = apps.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["837", "291097", "500", "12", "13"]);
+    }
+
+    #[test]
+    fn sort_apps_with_empty_order_sorts_case_insensitive_with_id_tiebreak() {
+        let mut apps = vec![
+            mk_app("b-id", "YouTube"),
+            mk_app("a-id", "youtube"),
+            mk_app("12", "Netflix"),
+            mk_app("500", "apple tv"),
+        ];
+        sort_apps_with_order(&mut apps, &[]);
+
+        let ids: Vec<&str> = apps.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["500", "12", "a-id", "b-id"]);
+    }
 }

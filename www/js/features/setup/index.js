@@ -1,5 +1,5 @@
 import { haptic, showToast } from '../../shared/store.js';
-import { openModal } from '../../shared/dialog.js';
+import { openModal, confirmDelete } from '../../shared/dialog.js';
 
 /**
  * Guided 3-Step Initial Setup Wizard (Zero-Clutter Onboarding):
@@ -723,13 +723,32 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
     const id = deviceIdInput?.value.trim();
     if (!id) return;
     haptic(14);
+
+    const room = roomInput?.value.trim() || '';
+    const name = friendlyInput?.value.trim() || selectedName?.textContent?.trim() || 'esta TV';
+    const label = room ? `${room} · ${name}` : name;
+
+    const confirmed = await confirmDelete({
+      title: `¿Eliminar TV "${label}"?`,
+      description: `Se quitará "${name}"${room ? ` (${room})` : ''} de tu Hub. Podrás volver a vincularla cuando quieras.`,
+      confirmLabel: 'Eliminar TV',
+    });
+    if (!confirmed) return;
+
     btnDeleteDevice.disabled = true;
     try {
       const res = await transport.deleteDevice(id);
       if (res?.devices) store.setDevices(res);
-      if (dialogSetup?.open) dialogSetup.close();
       showToast('TV eliminada');
-      onSaved?.();
+      if (!res?.devices?.length) {
+        if (titleEl) titleEl.textContent = 'Configurar tu TV';
+        if (descEl) descEl.textContent = 'No quedan televisores vinculados. Elige tu TV en tu Wi-Fi.';
+        goToStep(1);
+        runScan(null);
+      } else {
+        if (dialogSetup?.open) dialogSetup.close();
+        onSaved?.();
+      }
     } catch (err) {
       onRcaError(err);
     } finally {

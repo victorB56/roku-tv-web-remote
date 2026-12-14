@@ -61,6 +61,7 @@ export class RokuTransport {
   async sendDeeplink(_url) { throw new Error('Not implemented: sendDeeplink'); }
   async saveFavorites(_favorites) { throw new Error('Not implemented: saveFavorites'); }
   async setHiddenApps(_hiddenIds) { throw new Error('Not implemented: setHiddenApps'); }
+  async saveAppOrder(_order) { throw new Error('Not implemented: saveAppOrder'); }
 
   // 6. Telemetry SSE
   subscribeEvents(_handlers) { throw new Error('Not implemented: subscribeEvents'); }

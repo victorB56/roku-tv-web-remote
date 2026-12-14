@@ -93,6 +93,8 @@ pub struct DeviceRuntimeState {
     pub webos_config: Option<LgWebOsConfig>,
     pub favorites: Vec<String>,
     pub hidden_apps: Vec<String>,
+    #[serde(default)]
+    pub app_order: Vec<String>,
     pub device_info: Option<DeviceInfo>,
     pub firetv_status: Option<FireTvStatus>,
     pub firetv_adb_state: Option<FireTvAdbState>,
@@ -156,6 +158,7 @@ impl DeviceRuntimeState {
             webos_config: entry.webos_config,
             favorites: entry.favorites,
             hidden_apps: entry.hidden_apps,
+            app_order: entry.app_order,
             device_info: None,
             firetv_status: None,
             firetv_adb_state: None,
@@ -192,6 +195,7 @@ impl DeviceRuntimeState {
             webos_config: self.webos_config.clone(),
             favorites: self.favorites.clone(),
             hidden_apps: self.hidden_apps.clone(),
+            app_order: self.app_order.clone(),
             last_discovery_method: self.discovery_method,
             updated_at: self.updated_at.clone(),
         })
@@ -290,6 +294,7 @@ impl DeviceRegistry {
                 webos_config: None,
                 favorites: Vec::new(),
                 hidden_apps: Vec::new(),
+                app_order: Vec::new(),
                 device_info: None,
                 firetv_status: None,
                 firetv_adb_state: None,
@@ -611,17 +616,19 @@ impl AppState {
         self.storage.save_devices_file(&file).await
     }
 
-    /// Switches active device, cancelling any in-flight key hold, volume ramp, or macro on the outgoing TV.
-    pub async fn activate_device(&self, id: &str) -> Result<DeviceRuntimeState, AppError> {
-        // 1. Cancel volume ramp and macro on outgoing device
+    /// Cancels any in-flight volume ramp, macro, or held key on the currently active/outgoing TV.
+    pub async fn cancel_in_flight_controls(&self) {
         if let Some(tok) = self.volume_cancel.lock().await.take() {
             tok.cancel();
         }
         if let Some(tok) = self.macro_cancel.lock().await.take() {
             tok.cancel();
         }
+        {
+            let mut running = self.running_macro_id.write().await;
+            *running = None;
+        }
 
-        // 2. Release any held key on outgoing device to prevent stuck navigation
         let pending_release = {
             let mut hold = self.key_hold.lock().await;
             if let Some(tok) = hold.cancel_token.take() {
@@ -671,6 +678,11 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Switches active device, cancelling any in-flight key hold, volume ramp, or macro on the outgoing TV.
+    pub async fn activate_device(&self, id: &str) -> Result<DeviceRuntimeState, AppError> {
+        self.cancel_in_flight_controls().await;
 
         // 3. Switch active device in registry
         let (activated, summaries) = {

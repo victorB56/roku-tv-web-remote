@@ -56,6 +56,21 @@
   /* Motion */
   --ease-fast: 120ms cubic-bezier(0.2, 0, 0, 1);
   --ease-std: 200ms cubic-bezier(0.2, 0, 0, 1);
+
+  /* Fase 7.4: Easy Mode (Senior WCAG AAA High Contrast) Tokens */
+  --easy-bg: #000000;
+  --easy-card: #161622;
+  --easy-btn: #222235;
+  --easy-btn-hover: #2f2f48;
+  --easy-border: rgba(255, 255, 255, 0.30);
+  --easy-text: #ffffff;
+  --easy-text-soft: #e2e2ee;
+  --easy-power-on-bg: #15803d;
+  --easy-power-on-hover: #166534;
+  --easy-power-off-bg: #b91c1c;
+  --easy-power-off-hover: #991b1b;
+  --easy-ok-bg: #2563eb;
+  --easy-ok-hover: #1d4ed8;
 }
 
 /* Amazon Fire TV Remote Palette (Obsidian Charcoal + Signature Fire Orange/Amber) */

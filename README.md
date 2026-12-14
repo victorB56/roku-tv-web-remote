@@ -37,6 +37,13 @@ Control remoto web **ultraligero, instantáneo y 100% local** para **Roku TV**, 
 - **Macros de Brillo / Imagen (`*`), Grabadora en Vivo y *Sleep Timer*:**
   - Macros calibrables para menús `*` protegidas por **HomeScreenGuard** (bloquea `Info (*)` si la TV está en *Roku Home* para no mover ni borrar canales).
   - Modo **`⏺ Grabar con control`** para grabar secuencias directamente usando el D-Pad o teclado de la app, más *Sleep Timer* corriendo en el servidor Tokio.
+- **Reordenamiento Visual de Aplicaciones por TV (`PUT /api/apps/order`):**
+  - Reordena tus apps por televisor con **`⇅ Ordenar`** usando *Drag & Drop* en escritorio o botones táctiles grandes **`←` / `→`** en móvil, sincronizado en `data/devices.json` para toda la LAN (con **`↺ Orden A–Z`** para restablecer) y respetado automáticamente en Modo Fácil.
+- **Eliminación Segura de TVs y Macros (`🗑 Eliminar` + `↺ Restaurar`):**
+  - Elimina cualquier televisor vinculado (desde el selector de dispositivos o el asistente de configuración) y cualquier macro (personalizada o predefinida) siempre protegido por diálogo de confirmación explícito, manteniendo **`↺ Restaurar`** (`POST /api/macros/reset`) para recuperar las macros de fábrica en 1 toque.
+- **Modo Fácil para Personas de la 3.ª Edad (`👵 Modo Fácil`):**
+  - Interfaz dedicada de alto contraste **WCAG AAA** con botones gigantes (`≥ 64–76 px`), tipografía legible (`≥ 18–22 px`), selector de habitaciones, encendido/apagado con confirmación, volumen, canales, D-Pad extra grande, Top 4–6 apps y cero jerga técnica.
+  - Se guarda **por navegador en `localStorage` (`roku_easy_mode`)** con salida protegida por confirmación, para que el teléfono de un adulto mayor abra siempre en Modo Fácil sin afectar el control completo en otros dispositivos.
 - **Diagnóstico de Causa Raíz (RCA) en Vivo:**
   - Errores tipados `{ code, layer, root_cause, evidence, remediation }` para diagnosticar `HTTP 403` (*ECP Limited*), cambios de IP por DHCP, aislamiento multicast SSDP o reposo profundo WoWLAN.
 
@@ -80,6 +87,7 @@ flowchart TB
 │   │   ├── ports/             # Traits desacoplados
 │   │   └── infra/             # Adaptadores Roku ECP, Fire TV Lightning/ADB, LG webOS SSAP, SSDP/ARP, WoL y RCA
 │   └── features/              # 8 rebanadas verticales autónomas (axum 0.8)
+├── .agents/skills/            # 3 Skills Antigravity reutilizables y sanitizadas (Roku, Fire TV, LG webOS)
 └── www/                       # Frontend Vanilla ES2022 Modules + PWA (manifest + sw.js + PNG icons)
 ```
 
@@ -157,6 +165,16 @@ docker compose up -d --build
 .\scripts\deploy.ps1
 ```
 El script empaqueta el proyecto excluyendo `target/`, `data/` y `.env*`, lo transfiere por SSH preservando los datos remotos, reconstruye el contenedor y valida `/api/health`.
+
+---
+
+## Skills Reutilizables de Antigravity (`.agents/skills/`)
+
+Este repositorio incluye **3 skills independientes y 100% sanitizadas** (sin IPs reales, MACs, seriales ni tokens) descubiertas automáticamente por Antigravity para reutilizar todo el conocimiento de protocolos Multi-TV en otros proyectos:
+
+- **`.agents/skills/roku-ecp-control/SKILL.md`** — Cascada de descubrimiento LAN de 4 niveles (`:8060` + SSDP + ARP + `/24`), `ecp-setting-mode` (`HTTP 403`), energía discreta + WoWLAN UDP `:9`/`:7`, volumen real `0–100%` con delta cancelable, teclado UTF-8 `Lit_`, `KeyHoldWatchdog` `2.5 s`, `HomeScreenGuard` Roku OS 16 y `tvin`/ATSC/deep-links.
+- **`.agents/skills/firetv-lightning-adb-control/SKILL.md`** — Descubrimiento y wake DIAL (`:8009`), filtrado de dispositivos no-Amazon, Lightning `HTTPS :8080` con PIN de 4 dígitos y cuerpo vacío estricto (`Content-Length: 0`), íconos `appsV2` (`tvIconArt` en Fire OS 7), ADB puro en Rust (`:5555` RSA-2048 mincrypt) y consideraciones de hardware/Vega OS.
+- **`.agents/skills/lg-webos-ssap-control/SKILL.md`** — Descubrimiento SSDP + auto-MAC por ARP, `WSS :3001` obligatorio con auto-sanación frente a resets `:3000` (`10054`), manifiesto sin firmas heredadas para firmware 2024–2026 (`PROMPT` y `PIN` de 8 dígitos), suscripciones push 0-polling, Magic Remote pointer socket (`MENU`, `PAUSE`/`PLAY` dual), Active Standby `1008` y estrategia TLS multiplataforma en Rust.
 
 ---
 

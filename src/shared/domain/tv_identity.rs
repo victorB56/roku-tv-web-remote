@@ -524,6 +524,8 @@ pub struct PersistedDeviceEntry {
     pub favorites: Vec<String>,
     #[serde(default)]
     pub hidden_apps: Vec<String>,
+    #[serde(default)]
+    pub app_order: Vec<String>,
     pub last_discovery_method: DiscoveryMethod,
     pub updated_at: String,
 }
@@ -566,6 +568,7 @@ impl PersistedDevicesFile {
             webos_config: None,
             favorites,
             hidden_apps,
+            app_order: Vec::new(),
             last_discovery_method: v1.last_discovery_method,
             updated_at: v1.updated_at,
         };
@@ -804,5 +807,36 @@ mod tests {
         assert_eq!(v2.devices[0].kind, DeviceKind::RokuEcp);
         assert_eq!(v2.devices[0].favorites, vec!["837", "12"]);
         assert_eq!(v2.devices[0].hidden_apps, vec!["999"]);
+        assert!(v2.devices[0].app_order.is_empty());
+    }
+
+    #[test]
+    fn persisted_device_entry_deserializes_without_app_order_defaulting_empty() {
+        let legacy_v2 = r#"{
+            "id": "roku-sala",
+            "kind": "roku_ecp",
+            "ip": "192.168.1.100",
+            "favorites": ["837"],
+            "hidden_apps": ["999"],
+            "last_discovery_method": "manual_setup",
+            "updated_at": "2026-12-13T06:00:00Z"
+        }"#;
+        let parsed: PersistedDeviceEntry = serde_json::from_str(legacy_v2).unwrap();
+        assert!(parsed.app_order.is_empty());
+        assert_eq!(parsed.favorites, vec!["837"]);
+        assert_eq!(parsed.hidden_apps, vec!["999"]);
+
+        let with_order = r#"{
+            "id": "roku-sala",
+            "kind": "roku_ecp",
+            "ip": "192.168.1.100",
+            "favorites": ["837"],
+            "hidden_apps": [],
+            "app_order": ["12", "837", "291097"],
+            "last_discovery_method": "manual_setup",
+            "updated_at": "2026-12-13T06:00:00Z"
+        }"#;
+        let parsed_order: PersistedDeviceEntry = serde_json::from_str(with_order).unwrap();
+        assert_eq!(parsed_order.app_order, vec!["12", "837", "291097"]);
     }
 }

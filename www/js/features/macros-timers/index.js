@@ -1,5 +1,5 @@
 import { haptic, showToast, formatCountdown } from '../../shared/store.js';
-import { openModal } from '../../shared/dialog.js';
+import { openModal, confirmDelete } from '../../shared/dialog.js';
 
 /**
  * Formats macro steps for human-readable display, e.g.:
@@ -260,7 +260,7 @@ export function initMacrosTimersFeature({ transport, store, onRcaError, switchTa
 
     if (!visibleItems.length) {
       macrosList.innerHTML = canPictureMacros
-        ? '<p class="helper-text">No hay macros configuradas todavía.</p>'
+        ? '<p class="helper-text">No hay macros configuradas todavía. Usa <strong>↺ Restaurar</strong> para recuperar las macros predefinidas o crea una nueva.</p>'
         : '<p class="helper-text">Las macros de brillo ✱ son exclusivas de Roku TV. Puedes crear macros de navegación personalizadas con "+ Nueva" o "⏺ Grabar".</p>';
       return;
     }
@@ -308,26 +308,32 @@ export function initMacrosTimersFeature({ transport, store, onRcaError, switchTa
 
       actions.append(recBtn, calBtn);
 
-      if (!macro.builtin) {
-        const delBtn = document.createElement('button');
-        delBtn.type = 'button';
-        delBtn.className = 'icon-btn icon-btn--sm';
-        delBtn.setAttribute('aria-label', `Eliminar macro ${macro.name}`);
-        delBtn.title = 'Eliminar macro personalizada';
-        delBtn.textContent = '🗑';
-        delBtn.addEventListener('click', async () => {
-          haptic(12);
-          try {
-            await transport.deleteMacro(macro.id);
-            const next = store.getState().macros.items.filter((m) => m.id !== macro.id);
-            store.patchMacros({ items: next });
-            showToast(`Macro "${macro.name}" eliminada`);
-          } catch (err) {
-            onRcaError(err);
-          }
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn btn--danger-ghost btn--sm';
+      delBtn.setAttribute('aria-label', `Eliminar macro ${macro.name}`);
+      delBtn.title = macro.builtin ? 'Eliminar macro predefinida (puedes restaurarla)' : 'Eliminar macro personalizada';
+      delBtn.textContent = '🗑 Eliminar';
+      delBtn.addEventListener('click', async () => {
+        haptic(12);
+        const confirmed = await confirmDelete({
+          title: `¿Eliminar macro "${macro.name}"?`,
+          description: macro.builtin
+            ? 'Es una macro predefinida; podrás recuperarla en cualquier momento con "↺ Restaurar".'
+            : 'Esta macro personalizada se eliminará permanentemente.',
+          confirmLabel: 'Eliminar',
         });
-        actions.append(delBtn);
-      }
+        if (!confirmed) return;
+        try {
+          await transport.deleteMacro(macro.id);
+          const next = store.getState().macros.items.filter((m) => m.id !== macro.id);
+          store.patchMacros({ items: next });
+          showToast('Macro eliminada (usa ↺ Restaurar si deseas recuperarla)');
+        } catch (err) {
+          onRcaError(err);
+        }
+      });
+      actions.append(delBtn);
 
       const runBtn = document.createElement('button');
       runBtn.type = 'button';

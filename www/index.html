@@ -10,6 +10,16 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Hub Multi-TV 24/7 para Roku TV, Amazon Fire TV Stick y LG webOS TV">
   <title>Control Multi-TV — Hub LAN</title>
+  <script>
+    (function () {
+      try {
+        document.documentElement.dataset.uiMode =
+          localStorage.getItem('roku_easy_mode') === '1' ? 'easy' : 'standard';
+      } catch (e) {
+        document.documentElement.dataset.uiMode = 'standard';
+      }
+    })();
+  </script>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
   <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
@@ -53,6 +63,10 @@
           <span aria-hidden="true">⏱</span>
           <span id="header-timer-text">00:00</span>
         </span>
+        <button type="button" class="easy-enter-btn" id="btn-enter-easy-mode" aria-label="Activar Modo Fácil para adultos mayores" title="Modo Fácil (botones grandes)">
+          <span aria-hidden="true">👵</span>
+          <span class="easy-enter-btn__label">Modo Fácil</span>
+        </button>
         <button type="button" class="icon-btn" id="btn-open-setup" aria-label="Configurar TV y habitación" title="Configurar TV (Setup)">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3"/>
@@ -334,6 +348,16 @@
                 <button type="button" class="chip-btn" id="btn-filter-hidden" aria-pressed="false" title="Ver aplicaciones ocultas">
                   👁 Ocultas (0)
                 </button>
+                <button type="button" class="chip-btn" id="btn-apps-reorder" aria-pressed="false" title="Reordenar aplicaciones">
+                  ⇅ Ordenar
+                </button>
+              </div>
+            </div>
+            <div class="apps-reorder-bar" id="apps-reorder-bar" hidden>
+              <span class="apps-reorder-bar__hint">Arrastra o usa ← / → para mover tus apps</span>
+              <div class="apps-reorder-bar__actions">
+                <button type="button" class="btn btn--ghost btn--sm" id="btn-apps-order-reset">↺ Orden A–Z</button>
+                <button type="button" class="btn btn--primary btn--sm" id="btn-apps-order-done">✓ Listo</button>
               </div>
             </div>
             <div class="apps-grid" id="apps-grid" aria-live="polite">
@@ -497,6 +521,76 @@
         <button type="button" class="icon-btn icon-btn--sm" id="np-mute-btn" aria-label="Silenciar">🔇</button>
       </div>
     </footer>
+  </div>
+
+  <!-- FASE 7.4: Dedicated WCAG AAA Easy Mode View (Senior Mode) -->
+  <div class="easy-view" id="easy-mode-view" aria-label="Control en Modo Fácil">
+    <header class="easy-top-bar">
+      <div class="easy-rooms" id="easy-rooms-bar" role="group" aria-label="Elegir televisor"></div>
+      <button type="button" class="easy-exit-btn" id="btn-exit-easy-mode">Salir de Modo Fácil</button>
+    </header>
+
+    <main class="easy-main">
+      <!-- Giant Power Button -->
+      <button type="button" class="easy-power-btn" id="btn-easy-power" data-power="off" aria-label="Encender tele">
+        <span class="easy-power-btn__icon" aria-hidden="true">⏻</span>
+        <span id="easy-power-label">ENCENDER TELE</span>
+      </button>
+
+      <!-- Giant Volume & Channels -->
+      <section class="easy-card" id="easy-volume-card" aria-label="Volumen y canales">
+        <div class="easy-card__title" id="easy-volume-label">🔊 Volumen</div>
+        <div class="easy-vol-row" id="easy-volume-controls" role="group" aria-label="Control de volumen">
+          <button type="button" class="easy-btn easy-btn--vol" id="btn-easy-vol-down" aria-label="Bajar volumen">− Bajar</button>
+          <button type="button" class="easy-btn easy-btn--mute" id="btn-easy-vol-mute" aria-pressed="false" aria-label="Silenciar">🔇 Silencio</button>
+          <button type="button" class="easy-btn easy-btn--vol" id="btn-easy-vol-up" aria-label="Subir volumen">+ Subir</button>
+        </div>
+        <p class="easy-ir-note" id="easy-volume-ir-note" hidden>
+          Usa el control físico de la tele para subir o bajar el volumen.
+        </p>
+
+        <div class="easy-channels-row" id="easy-channels-section" role="group" aria-label="Cambiar de canal">
+          <button type="button" class="easy-btn easy-btn--ch" data-easy-key="ChannelDown" aria-label="Canal anterior">Canal −</button>
+          <button type="button" class="easy-btn easy-btn--ch" data-easy-key="ChannelUp" aria-label="Siguiente canal">Canal +</button>
+        </div>
+      </section>
+
+      <!-- Extra-Large 3x3 D-Pad + Back/Home + Playback -->
+      <section class="easy-card" aria-label="Moverse y elegir">
+        <div class="easy-dpad" role="group" aria-label="Flechas y botón OK">
+          <span class="easy-dpad__spacer" aria-hidden="true"></span>
+          <button type="button" class="easy-dpad__btn" data-easy-key="Up" aria-label="Arriba">▲</button>
+          <span class="easy-dpad__spacer" aria-hidden="true"></span>
+
+          <button type="button" class="easy-dpad__btn" data-easy-key="Left" aria-label="Izquierda">◀</button>
+          <button type="button" class="easy-dpad__btn easy-dpad__btn--ok" data-easy-key="Select" aria-label="Aceptar OK">OK</button>
+          <button type="button" class="easy-dpad__btn" data-easy-key="Right" aria-label="Derecha">▶</button>
+
+          <span class="easy-dpad__spacer" aria-hidden="true"></span>
+          <button type="button" class="easy-dpad__btn" data-easy-key="Down" aria-label="Abajo">▼</button>
+          <span class="easy-dpad__spacer" aria-hidden="true"></span>
+        </div>
+
+        <div class="easy-nav-row" role="group" aria-label="Regresar o ir al inicio">
+          <button type="button" class="easy-btn easy-btn--nav" data-easy-key="Back" aria-label="Regresar">← Regresar</button>
+          <button type="button" class="easy-btn easy-btn--nav" data-easy-key="Home" aria-label="Ir al inicio">🏠 Inicio</button>
+        </div>
+
+        <div class="easy-media-row" role="group" aria-label="Pausar o reproducir">
+          <button type="button" class="easy-btn easy-btn--media" id="btn-easy-playpause" data-easy-key="Play">⏯ Pausar / Seguir</button>
+          <button type="button" class="easy-btn easy-btn--media" id="btn-easy-play-only" data-easy-key="MediaPlay" hidden>▶ Reproducir</button>
+          <button type="button" class="easy-btn easy-btn--media" id="btn-easy-pause-only" data-easy-key="Pause" hidden>⏸ Pausar</button>
+        </div>
+      </section>
+
+      <!-- Top 4-6 Favorite / Ordered Apps -->
+      <section class="easy-card" aria-label="Mis aplicaciones">
+        <h2 class="easy-card__title">Mis Aplicaciones</h2>
+        <div class="easy-apps-grid" id="easy-apps-grid">
+          <p class="easy-apps__empty">Cargando tus aplicaciones…</p>
+        </div>
+      </section>
+    </main>
   </div>
 
   <!-- Toast feedback region -->
@@ -773,16 +867,15 @@
                 </label>
               </div>
             </div>
-
-            <div style="margin-top: 8px;">
-              <button type="button" class="btn btn--danger btn--sm" id="btn-setup-delete-device" hidden>🗑 Eliminar esta TV</button>
-            </div>
           </div>
         </details>
 
-        <div class="modal__actions">
-          <button type="button" class="btn btn--ghost" data-close-dialog="dialog-setup">Cancelar</button>
-          <button type="submit" class="btn btn--primary" id="btn-setup-save">Guardar TV ✓</button>
+        <div class="modal__actions modal__actions--split">
+          <button type="button" class="btn btn--danger" id="btn-setup-delete-device" hidden>🗑 Eliminar esta TV</button>
+          <div class="modal__actions-right">
+            <button type="button" class="btn btn--ghost" data-close-dialog="dialog-setup">Cancelar</button>
+            <button type="submit" class="btn btn--primary" id="btn-setup-save">Guardar TV ✓</button>
+          </div>
         </div>
       </form>
 
@@ -795,6 +888,42 @@
           <button type="button" class="btn btn--ghost" id="btn-setup-add-another">＋ Agregar otra TV</button>
           <button type="button" class="btn btn--primary" id="btn-setup-finish">🎮 Ir a mi control</button>
         </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MODAL 6: Reusable Safe Delete Confirmation (Fase 7.2 & 7.3) -->
+  <dialog class="modal" id="dialog-confirm-delete" closedby="any" aria-labelledby="confirm-delete-title">
+    <div class="modal__content">
+      <h2 class="modal__title" id="confirm-delete-title">¿Confirmar eliminación?</h2>
+      <p class="modal__desc" id="confirm-delete-desc"></p>
+      <div class="modal__actions">
+        <button type="button" class="btn btn--ghost" id="btn-confirm-delete-cancel" autofocus>Cancelar</button>
+        <button type="button" class="btn btn--danger" id="btn-confirm-delete-ok">Eliminar</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MODAL 7: Exit Easy Mode Confirmation (Fase 7.4) -->
+  <dialog class="modal modal--easy" id="dialog-confirm-exit-easy" closedby="any" aria-labelledby="exit-easy-title">
+    <div class="modal__content">
+      <h2 class="modal__title" id="exit-easy-title">¿Salir del Modo Fácil?</h2>
+      <p class="modal__desc">¿Quieres salir del Modo Fácil y ver el control completo?</p>
+      <div class="modal__actions modal__actions--easy">
+        <button type="button" class="btn btn--primary easy-dialog-btn" id="btn-exit-easy-cancel" autofocus>Seguir en Modo Fácil</button>
+        <button type="button" class="btn btn--ghost easy-dialog-btn" id="btn-exit-easy-confirm">Sí, salir</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MODAL 8: Easy Mode Giant Power-Off Confirmation (Fase 7.4) -->
+  <dialog class="modal modal--easy" id="dialog-easy-power-off" closedby="any" aria-labelledby="easy-power-off-title">
+    <div class="modal__content">
+      <h2 class="modal__title" id="easy-power-off-title">¿Apagar la tele?</h2>
+      <p class="modal__desc" id="easy-power-off-desc">¿Seguro que quieres apagar la tele?</p>
+      <div class="modal__actions modal__actions--easy">
+        <button type="button" class="btn btn--ghost easy-dialog-btn" id="btn-easy-power-cancel" autofocus>No, dejar encendida</button>
+        <button type="button" class="btn easy-dialog-btn easy-dialog-btn--danger" id="btn-easy-power-confirm">Sí, apagar tele</button>
       </div>
     </div>
   </dialog>
