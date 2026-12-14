@@ -2845,3 +2845,183 @@ html[data-ui-mode="easy"] .toast {
 .easy-dialog-btn--danger:hover {
   background: var(--easy-power-off-hover);
 }
+
+/* Easy Mode Video Inputs & Apps Customizer */
+.easy-card__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.easy-customize-btn {
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 2px solid rgba(255, 255, 255, 0.25);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e2ee;
+  font-size: 0.95rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.easy-customize-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.easy-inputs-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.easy-input-btn {
+  min-height: 68px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  border: 2px solid rgba(255, 255, 255, 0.28);
+  background: #1e1e30;
+  color: #ffffff;
+  font-size: 1.15rem;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.easy-input-btn:hover {
+  background: #2a2a42;
+}
+
+.easy-input-btn.is-active {
+  background: var(--easy-ok-bg);
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.3);
+}
+
+.modal--easy-customizer .modal__content {
+  max-width: 560px;
+}
+
+.easy-limit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.easy-limit-row__label {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.easy-limit-pills {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.easy-limit-pill {
+  min-height: 44px;
+  min-width: 54px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 2px solid rgba(255, 255, 255, 0.25);
+  background: #1e1e30;
+  color: #e2e2ee;
+  font-size: 1rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.easy-limit-pill.is-active {
+  background: var(--easy-ok-bg);
+  border-color: #ffffff;
+  color: #ffffff;
+}
+
+.easy-customizer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 48vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.easy-customizer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: #1b1b2b;
+}
+
+.easy-customizer-row.is-hidden {
+  opacity: 0.55;
+}
+
+.easy-customizer-row__info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.easy-customizer-row__pos {
+  font-size: 0.85rem;
+  font-weight: 800;
+  color: #b4b4cc;
+  min-width: 26px;
+}
+
+.easy-customizer-row__name {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: #ffffff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.easy-customizer-row__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.easy-customizer-btn {
+  min-height: 42px;
+  min-width: 42px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: #27273d;
+  color: #ffffff;
+  font-size: 0.95rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.easy-customizer-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.easy-customizer-btn--vis.is-visible {
+  background: #15803d;
+  border-color: #4ade80;
+}

@@ -1324,9 +1324,11 @@ impl LgWebOsSsapAdapter {
                     if idx == 0 {
                         continue;
                     }
-                    return Err(DiagnosticIncident::webos_tls_handshake_failed(
+                    // TCP unreachable/refused means the LG TV is off, in deep standby, or changed IP via DHCP —
+                    // NOT a broken TLS handshake or revoked pairing key.
+                    return Err(DiagnosticIncident::webos_ws_disconnected(
                         &format!("{ip}:{WEBOS_WSS_PORT}/{WEBOS_WS_PORT}"),
-                        last_tcp_err,
+                        format!("{last_tcp_err} (TV apagada/en reposo; no requiere re-vincular)"),
                     )
                     .into());
                 }
@@ -1335,9 +1337,9 @@ impl LgWebOsSsapAdapter {
                     if idx == 0 {
                         continue;
                     }
-                    return Err(DiagnosticIncident::webos_tls_handshake_failed(
+                    return Err(DiagnosticIncident::webos_ws_disconnected(
                         &format!("{ip}:{WEBOS_WSS_PORT}/{WEBOS_WS_PORT}"),
-                        last_tcp_err,
+                        format!("{last_tcp_err} (TV apagada/en reposo; no requiere re-vincular)"),
                     )
                     .into());
                 }
@@ -1401,7 +1403,7 @@ impl LgWebOsSsapAdapter {
             ));
         }
 
-        Err(DiagnosticIncident::webos_tls_handshake_failed(
+        Err(DiagnosticIncident::webos_ws_disconnected(
             &format!("{ip}:{WEBOS_WSS_PORT}"),
             last_tcp_err,
         )

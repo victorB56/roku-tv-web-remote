@@ -7,6 +7,27 @@ import {
 import { openModal, closeModal } from '../../shared/dialog.js';
 
 const EASY_MODE_STORAGE_KEY = 'roku_easy_mode';
+const EASY_APPS_LIMIT_STORAGE_KEY = 'roku_easy_apps_limit';
+
+function getStoredAppsLimit() {
+  try {
+    const raw = window.localStorage.getItem(EASY_APPS_LIMIT_STORAGE_KEY);
+    if (raw === '0') return 0; // 0 = show all
+    const n = Number(raw);
+    if ([4, 6, 8].includes(n)) return n;
+  } catch {
+    // Ignore storage errors
+  }
+  return 6;
+}
+
+function setStoredAppsLimit(limit) {
+  try {
+    window.localStorage.setItem(EASY_APPS_LIMIT_STORAGE_KEY, String(limit));
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function roomEmoji(roomName) {
   const s = String(roomName || '').toLowerCase();
@@ -42,7 +63,20 @@ export function initEasyModeFeature({ transport, store, onRcaError, onDeviceActi
   const btnPlayOnly = document.getElementById('btn-easy-play-only');
   const btnPauseOnly = document.getElementById('btn-easy-pause-only');
 
+  const inputsSection = document.getElementById('easy-inputs-section');
+  const inputsGrid = document.getElementById('easy-inputs-grid');
   const appsGrid = document.getElementById('easy-apps-grid');
+  const btnCustomizeApps = document.getElementById('btn-easy-customize-apps');
+
+  // Apps Customizer Modal
+  const dialogCustomize = document.getElementById('dialog-easy-apps-customize');
+  const btnCustomizeClose = document.getElementById('btn-easy-customizer-close');
+  const btnCustomizeReset = document.getElementById('btn-easy-customizer-reset');
+  const btnCustomizeDone = document.getElementById('btn-easy-customizer-done');
+  const customizerList = document.getElementById('easy-customizer-list');
+  const limitPillsBox = document.getElementById('easy-apps-limit-pills');
+
+  let easyAppsLimit = getStoredAppsLimit();
 
   // Confirmation dialogs
   const dialogExit = document.getElementById('dialog-confirm-exit-easy');
@@ -170,6 +204,40 @@ export function initEasyModeFeature({ transport, store, onRcaError, onDeviceActi
     if (btnPauseOnly) btnPauseOnly.hidden = !isWebOs;
   };
 
+  const renderInputs = () => {
+    if (!inputsSection || !inputsGrid) return;
+    const { inputs } = store.getState().catalog;
+    const activeAppId = store.getState().tv.active_app?.id;
+
+    if (!inputs || !inputs.length) {
+      inputsSection.hidden = true;
+      inputsGrid.replaceChildren();
+      return;
+    }
+
+    inputsSection.hidden = false;
+    inputsGrid.replaceChildren();
+    for (const input of inputs) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const isActive = Boolean(activeAppId && activeAppId === input.id);
+      btn.className = `easy-input-btn${isActive ? ' is-active' : ''}`;
+      btn.setAttribute('aria-pressed', String(isActive));
+      const icon = input.id === 'tvinput.dtv' || input.id === 'com.webos.app.livetv' ? '📡' : '🔌';
+      btn.textContent = `${icon} ${input.name}`;
+      btn.addEventListener('click', async () => {
+        haptic(16);
+        showToast(`Cambiando a ${input.name}…`);
+        try {
+          await transport.launchApp(input.id);
+        } catch (err) {
+          onRcaError?.(err);
+        }
+      });
+      inputsGrid.appendChild(btn);
+    }
+  };
+
   const renderApps = () => {
     if (!appsGrid) return;
     const { apps, favorites, hidden, app_order, loaded } = store.getState().catalog;
@@ -182,10 +250,11 @@ export function initEasyModeFeature({ transport, store, onRcaError, onDeviceActi
     }
 
     const visible = (apps || []).filter((app) => !hiddenSet.has(app.id) && !app.hidden);
-    const ordered = sortAppsCatalog(visible, {
+    const sorted = sortAppsCatalog(visible, {
       favorites,
       appOrder: app_order,
-    }).slice(0, 6);
+    });
+    const ordered = easyAppsLimit > 0 ? sorted.slice(0, easyAppsLimit) : sorted;
 
     if (!ordered.length) {
       appsGrid.innerHTML = '<p class="easy-apps__empty">Enciende la tele para ver tus aplicaciones.</p>';
@@ -236,12 +305,168 @@ export function initEasyModeFeature({ transport, store, onRcaError, onDeviceActi
     }
   };
 
+  const renderLimitPills = () => {
+    if (!limitPillsBox) return;
+    limitPillsBox.querySelectorAll('[data-easy-limit]').forEach((btn) => {
+      const val = Number(btn.getAttribute('data-easy-limit'));
+      const active = val === easyAppsLimit;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+  };
+
+  const renderCustomizerList = () => {
+    if (!customizerList) return;
+    const { apps, favorites, hidden, app_order } = store.getState().catalog;
+    const hiddenSet = new Set(hidden || []);
+    const allSorted = sortAppsCatalog(apps || [], { favorites, appOrder: app_order });
+    const visibleIds = allSorted
+      .filter((a) => !hiddenSet.has(a.id) && !a.hidden)
+      .map((a) => a.id);
+
+    customizerList.replaceChildren();
+    if (!allSorted.length) {
+      customizerList.innerHTML = '<p class="easy-apps__empty">Enciende la tele para personalizar sus aplicaciones.</p>';
+      return;
+    }
+
+    const commitOrder = async (nextVisibleIds) => {
+      const nextApps = sortAppsCatalog(store.getState().catalog.apps || [], {
+        favorites: store.getState().catalog.favorites,
+        appOrder: nextVisibleIds,
+      });
+      store.patchCatalog({ apps: nextApps, app_order: nextVisibleIds });
+      haptic(12);
+      try {
+        await transport.saveAppOrder(nextVisibleIds);
+      } catch (err) {
+        onRcaError?.(err);
+      }
+    };
+
+    const toggleHidden = async (appId) => {
+      const currHidden = new Set(store.getState().catalog.hidden || []);
+      if (currHidden.has(appId)) {
+        currHidden.delete(appId);
+      } else {
+        currHidden.add(appId);
+      }
+      const nextHidden = Array.from(currHidden);
+      const nextApps = (store.getState().catalog.apps || []).map((a) => ({
+        ...a,
+        hidden: currHidden.has(a.id),
+      }));
+      store.patchCatalog({ hidden: nextHidden, apps: nextApps });
+      haptic(12);
+      try {
+        await transport.saveHiddenApps(nextHidden);
+      } catch (err) {
+        onRcaError?.(err);
+      }
+    };
+
+    allSorted.forEach((app) => {
+      const isHidden = hiddenSet.has(app.id) || Boolean(app.hidden);
+      const visIdx = visibleIds.indexOf(app.id);
+
+      const row = document.createElement('div');
+      row.className = `easy-customizer-row${isHidden ? ' is-hidden' : ''}`;
+
+      const info = document.createElement('div');
+      info.className = 'easy-customizer-row__info';
+
+      const pos = document.createElement('span');
+      pos.className = 'easy-customizer-row__pos';
+      pos.textContent = isHidden ? '—' : `#${visIdx + 1}`;
+
+      const name = document.createElement('span');
+      name.className = 'easy-customizer-row__name';
+      name.textContent = app.name;
+      info.append(pos, name);
+
+      const actions = document.createElement('div');
+      actions.className = 'easy-customizer-row__actions';
+
+      const btnUp = document.createElement('button');
+      btnUp.type = 'button';
+      btnUp.className = 'easy-customizer-btn';
+      btnUp.textContent = '↑';
+      btnUp.setAttribute('aria-label', `Subir ${app.name}`);
+      btnUp.disabled = isHidden || visIdx <= 0;
+      btnUp.addEventListener('click', () => {
+        if (visIdx <= 0) return;
+        const next = [...visibleIds];
+        [next[visIdx - 1], next[visIdx]] = [next[visIdx], next[visIdx - 1]];
+        commitOrder(next);
+      });
+
+      const btnDown = document.createElement('button');
+      btnDown.type = 'button';
+      btnDown.className = 'easy-customizer-btn';
+      btnDown.textContent = '↓';
+      btnDown.setAttribute('aria-label', `Bajar ${app.name}`);
+      btnDown.disabled = isHidden || visIdx < 0 || visIdx >= visibleIds.length - 1;
+      btnDown.addEventListener('click', () => {
+        if (visIdx < 0 || visIdx >= visibleIds.length - 1) return;
+        const next = [...visibleIds];
+        [next[visIdx], next[visIdx + 1]] = [next[visIdx + 1], next[visIdx]];
+        commitOrder(next);
+      });
+
+      const btnVis = document.createElement('button');
+      btnVis.type = 'button';
+      btnVis.className = `easy-customizer-btn easy-customizer-btn--vis${!isHidden ? ' is-visible' : ''}`;
+      btnVis.textContent = isHidden ? 'Oculta' : '✓ Visible';
+      btnVis.setAttribute('aria-pressed', String(!isHidden));
+      btnVis.addEventListener('click', () => toggleHidden(app.id));
+
+      actions.append(btnUp, btnDown, btnVis);
+      row.append(info, actions);
+      customizerList.appendChild(row);
+    });
+  };
+
+  btnCustomizeApps?.addEventListener('click', () => {
+    haptic(12);
+    renderLimitPills();
+    renderCustomizerList();
+    openModal(dialogCustomize);
+  });
+
+  btnCustomizeClose?.addEventListener('click', () => closeModal(dialogCustomize, 'close'));
+  btnCustomizeDone?.addEventListener('click', () => {
+    closeModal(dialogCustomize, 'done');
+    showToast('Aplicaciones del Modo Fácil guardadas');
+  });
+
+  btnCustomizeReset?.addEventListener('click', async () => {
+    haptic(12);
+    store.patchCatalog({ app_order: [] });
+    try {
+      await transport.saveAppOrder([]);
+      showToast('Orden restablecido a A–Z');
+    } catch (err) {
+      onRcaError?.(err);
+    }
+  });
+
+  limitPillsBox?.querySelectorAll('[data-easy-limit]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      easyAppsLimit = Number(btn.getAttribute('data-easy-limit')) || 0;
+      setStoredAppsLimit(easyAppsLimit);
+      haptic(10);
+      renderLimitPills();
+      renderApps();
+    });
+  });
+
   // Enter Easy Mode (1-tap from standard header)
   btnEnterEasy?.addEventListener('click', () => {
     haptic(16);
     applyUiMode(true);
     renderRooms();
     renderTvAndControls();
+    renderInputs();
     renderApps();
     window.scrollTo({ top: 0, behavior: 'instant' });
   });
@@ -360,12 +585,17 @@ export function initEasyModeFeature({ transport, store, onRcaError, onDeviceActi
       renderTvAndControls();
     }
     if (slice === 'catalog' || slice === 'tv') {
+      renderInputs();
       renderApps();
+      if (dialogCustomize?.open) {
+        renderCustomizerList();
+      }
     }
   });
 
   renderRooms();
   renderTvAndControls();
+  renderInputs();
   renderApps();
 
   return {
@@ -374,6 +604,7 @@ export function initEasyModeFeature({ transport, store, onRcaError, onDeviceActi
       applyUiMode(Boolean(enabled));
       renderRooms();
       renderTvAndControls();
+      renderInputs();
       renderApps();
     },
   };

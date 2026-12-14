@@ -583,9 +583,18 @@
         </div>
       </section>
 
-      <!-- Top 4-6 Favorite / Ordered Apps -->
+      <!-- Video Inputs (HDMI / AV / Live TV — hidden on Fire TV) -->
+      <section class="easy-card" id="easy-inputs-section" aria-label="Entradas de video" hidden>
+        <h2 class="easy-card__title">📺 Entradas de Video</h2>
+        <div class="easy-inputs-grid" id="easy-inputs-grid"></div>
+      </section>
+
+      <!-- Top Favorite / Ordered Apps + Quick Customize -->
       <section class="easy-card" aria-label="Mis aplicaciones">
-        <h2 class="easy-card__title">Mis Aplicaciones</h2>
+        <div class="easy-card__header">
+          <h2 class="easy-card__title">Mis Aplicaciones</h2>
+          <button type="button" class="easy-customize-btn" id="btn-easy-customize-apps" aria-label="Personalizar aplicaciones del Modo Fácil">⚙ Personalizar</button>
+        </div>
         <div class="easy-apps-grid" id="easy-apps-grid">
           <p class="easy-apps__empty">Cargando tus aplicaciones…</p>
         </div>
@@ -924,6 +933,31 @@
       <div class="modal__actions modal__actions--easy">
         <button type="button" class="btn btn--ghost easy-dialog-btn" id="btn-easy-power-cancel" autofocus>No, dejar encendida</button>
         <button type="button" class="btn easy-dialog-btn easy-dialog-btn--danger" id="btn-easy-power-confirm">Sí, apagar tele</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MODAL 9: Easy Mode Apps Customizer (Order, Visibility & Limit) -->
+  <dialog class="modal modal--easy modal--easy-customizer" id="dialog-easy-apps-customize" closedby="any" aria-labelledby="easy-customizer-title">
+    <div class="modal__content">
+      <div class="modal__header">
+        <h2 class="modal__title" id="easy-customizer-title">Personalizar Aplicaciones</h2>
+        <button type="button" class="icon-btn icon-btn--sm" id="btn-easy-customizer-close" aria-label="Cerrar">✕</button>
+      </div>
+      <p class="modal__desc">Elige cuántas apps ver, cuáles mostrar y en qué orden aparecerán en el Modo Fácil.</p>
+      <div class="easy-limit-row" role="group" aria-label="Cantidad de aplicaciones visibles">
+        <span class="easy-limit-row__label">Mostrar:</span>
+        <div class="easy-limit-pills" id="easy-apps-limit-pills">
+          <button type="button" class="easy-limit-pill" data-easy-limit="4">4</button>
+          <button type="button" class="easy-limit-pill" data-easy-limit="6">6</button>
+          <button type="button" class="easy-limit-pill" data-easy-limit="8">8</button>
+          <button type="button" class="easy-limit-pill" data-easy-limit="0">Todas</button>
+        </div>
+      </div>
+      <div class="easy-customizer-list" id="easy-customizer-list"></div>
+      <div class="modal__actions modal__actions--spread">
+        <button type="button" class="btn btn--ghost" id="btn-easy-customizer-reset">↺ Orden A–Z</button>
+        <button type="button" class="btn btn--primary" id="btn-easy-customizer-done">✓ Listo</button>
       </div>
     </div>
   </dialog>
