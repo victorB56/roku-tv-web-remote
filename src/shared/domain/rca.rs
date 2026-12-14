@@ -9,6 +9,7 @@ pub enum DiagnosticLayer {
     EcpProtocol,
     FireTvLightning,
     AdbProtocol,
+    WebOsSsap,
     DomainGuard,
     Application,
     Storage,
@@ -54,6 +55,18 @@ pub enum RootCauseCode {
     FireTvVolumeUnsupported,
     #[serde(rename = "FIRETV_VEGA_OS_UNSUPPORTED")]
     FireTvVegaOsUnsupported,
+    #[serde(rename = "WEBOS_PAIRING_REQUIRED")]
+    WebOsPairingRequired,
+    #[serde(rename = "WEBOS_PAIRING_REJECTED")]
+    WebOsPairingRejected,
+    #[serde(rename = "WEBOS_PIN_INVALID")]
+    WebOsPinInvalid,
+    #[serde(rename = "WEBOS_MOBILE_TV_ON_DISABLED")]
+    WebOsMobileTvOnDisabled,
+    #[serde(rename = "WEBOS_TLS_HANDSHAKE_FAILED")]
+    WebOsTlsHandshakeFailed,
+    #[serde(rename = "WEBOS_WS_DISCONNECTED")]
+    WebOsWsDisconnected,
     FeatureUnsupportedForDevice,
 }
 
@@ -103,10 +116,11 @@ impl DiagnosticIncident {
 
     pub fn http_status(&self) -> u16 {
         match self.code {
-            RootCauseCode::FireTvPinRequired => 401,
+            RootCauseCode::FireTvPinRequired | RootCauseCode::WebOsPairingRequired => 401,
             RootCauseCode::EcpPermissionLimited
             | RootCauseCode::Rfc1918SecurityReject
-            | RootCauseCode::FireTvAdbUnauthorized => 403,
+            | RootCauseCode::FireTvAdbUnauthorized
+            | RootCauseCode::WebOsPairingRejected => 403,
             RootCauseCode::MacroGuardRokuHome
             | RootCauseCode::FireTvVolumeUnsupported
             | RootCauseCode::FeatureUnsupportedForDevice => 409,
@@ -114,12 +128,17 @@ impl DiagnosticIncident {
             RootCauseCode::InvalidRemoteKey
             | RootCauseCode::UnsupportedDeepLink
             | RootCauseCode::InvalidRequest
-            | RootCauseCode::FireTvPinInvalid => 400,
+            | RootCauseCode::FireTvPinInvalid
+            | RootCauseCode::WebOsPinInvalid => 400,
             RootCauseCode::DeviceNotFound | RootCauseCode::MacroNotFound => 404,
-            RootCauseCode::TvDeepSleepWowlan | RootCauseCode::FireTvUsbPowerSuspected => 503,
+            RootCauseCode::TvDeepSleepWowlan
+            | RootCauseCode::FireTvUsbPowerSuspected
+            | RootCauseCode::WebOsMobileTvOnDisabled
+            | RootCauseCode::WebOsWsDisconnected => 503,
             RootCauseCode::EcpRequestFailed
             | RootCauseCode::EcpXmlParseError
-            | RootCauseCode::FireTvRequestFailed => 502,
+            | RootCauseCode::FireTvRequestFailed
+            | RootCauseCode::WebOsTlsHandshakeFailed => 502,
             RootCauseCode::StorageIoError => 500,
             RootCauseCode::DhcpIpDriftHealed
             | RootCauseCode::SsdpMulticastBlocked
@@ -379,6 +398,72 @@ impl DiagnosticIncident {
             "Cambia el selector superior a tu Roku TV para usar esta función.",
         )
     }
+
+    pub fn webos_pairing_required(evidence: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::WebOsPairingRequired,
+            DiagnosticLayer::WebOsSsap,
+            DiagnosticSeverity::Error,
+            "La TV LG requiere autorización inicial o su client-key fue revocada.",
+            evidence,
+            "Abre ⚙ Configurar TV y acepta el aviso en tu TV LG (o vincula con código PIN de 8 dígitos).",
+        )
+    }
+
+    pub fn webos_pairing_rejected(evidence: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::WebOsPairingRejected,
+            DiagnosticLayer::WebOsSsap,
+            DiagnosticSeverity::Error,
+            "La solicitud de vinculación fue rechazada en pantalla o bloqueada en la TV LG.",
+            evidence,
+            "En tu TV LG ve a Configuración → General → Dispositivos externos → LG Connect Apps (actívalo) y pulsa 'Aceptar' cuando aparezca el aviso.",
+        )
+    }
+
+    pub fn webos_pin_invalid(evidence: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::WebOsPinInvalid,
+            DiagnosticLayer::WebOsSsap,
+            DiagnosticSeverity::Warning,
+            "El código PIN de 8 dígitos ingresado es incorrecto o expiró.",
+            evidence,
+            "Solicita un nuevo PIN en tu TV LG e ingresa los 8 dígitos antes de 60 segundos.",
+        )
+    }
+
+    pub fn webos_mobile_tv_on_disabled(ip: &str, evidence: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::WebOsMobileTvOnDisabled,
+            DiagnosticLayer::Network,
+            DiagnosticSeverity::Warning,
+            format!("Se enviaron 3 ráfagas Magic Packet WoL a la TV LG ({ip}), pero sigue apagada tras 12 s."),
+            evidence,
+            "Activa en tu TV LG: Configuración → General → Dispositivos externos → Encendido de TV con móvil → Encender mediante Wi-Fi.",
+        )
+    }
+
+    pub fn webos_tls_handshake_failed(endpoint: &str, detail: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::WebOsTlsHandshakeFailed,
+            DiagnosticLayer::WebOsSsap,
+            DiagnosticSeverity::Error,
+            format!("Falló la negociación WSS TLS o conexión TCP hacia la TV LG ({endpoint})."),
+            detail,
+            "Verifica que la TV LG esté encendida en la misma red Wi-Fi y que 'LG Connect Apps' esté habilitado.",
+        )
+    }
+
+    pub fn webos_ws_disconnected(endpoint: &str, detail: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::WebOsWsDisconnected,
+            DiagnosticLayer::WebOsSsap,
+            DiagnosticSeverity::Warning,
+            format!("El canal WebSocket SSAP con la TV LG ({endpoint}) se cerró inesperadamente."),
+            detail,
+            "Usa el botón Encender (Smart Wake) o pulsa Redescubrir TV si cambió su IP por DHCP.",
+        )
+    }
 }
 
 #[derive(Debug, Error)]
@@ -464,6 +549,48 @@ mod tests {
         assert_eq!(
             DiagnosticIncident::feature_unsupported_for_device("atsc", "fire_tv").http_status(),
             409
+        );
+
+        let w_req = DiagnosticIncident::webos_pairing_required("missing key");
+        assert_eq!(w_req.http_status(), 401);
+        assert_eq!(
+            serde_json::to_value(&w_req).unwrap()["code"],
+            "WEBOS_PAIRING_REQUIRED"
+        );
+
+        let w_rej = DiagnosticIncident::webos_pairing_rejected("403 rejected");
+        assert_eq!(w_rej.http_status(), 403);
+        assert_eq!(
+            serde_json::to_value(&w_rej).unwrap()["code"],
+            "WEBOS_PAIRING_REJECTED"
+        );
+
+        let w_pin = DiagnosticIncident::webos_pin_invalid("bad pin");
+        assert_eq!(w_pin.http_status(), 400);
+        assert_eq!(
+            serde_json::to_value(&w_pin).unwrap()["code"],
+            "WEBOS_PIN_INVALID"
+        );
+
+        let w_wol = DiagnosticIncident::webos_mobile_tv_on_disabled("192.168.1.120", "timeout");
+        assert_eq!(w_wol.http_status(), 503);
+        assert_eq!(
+            serde_json::to_value(&w_wol).unwrap()["code"],
+            "WEBOS_MOBILE_TV_ON_DISABLED"
+        );
+
+        let w_tls = DiagnosticIncident::webos_tls_handshake_failed(":3001", "refused");
+        assert_eq!(w_tls.http_status(), 502);
+        assert_eq!(
+            serde_json::to_value(&w_tls).unwrap()["code"],
+            "WEBOS_TLS_HANDSHAKE_FAILED"
+        );
+
+        let w_ws = DiagnosticIncident::webos_ws_disconnected(":3001", "eof");
+        assert_eq!(w_ws.http_status(), 503);
+        assert_eq!(
+            serde_json::to_value(&w_ws).unwrap()["code"],
+            "WEBOS_WS_DISCONNECTED"
         );
     }
 }

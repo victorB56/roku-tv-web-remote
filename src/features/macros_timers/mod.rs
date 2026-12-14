@@ -345,6 +345,7 @@ async fn post_macro_run(
         let kind_label = match dev.kind {
             DeviceKind::RokuEcp => "Roku TV",
             DeviceKind::FireTv => "Fire TV Stick",
+            DeviceKind::LgWebOs => "LG webOS TV",
         };
         let inc = DiagnosticIncident::feature_unsupported_for_device(&macro_def.name, kind_label)
             .with_device_room(dev.room.clone());

@@ -8,12 +8,12 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::app_state::AppState;
+use crate::app_state::{AppState, DeviceRuntimeState};
 use crate::features::discovery::DeviceQuery;
 use crate::features::power;
-use crate::shared::domain::catalog::{parse_deep_link, ActiveApp, AppKind};
-use crate::shared::domain::rca::{AppError, DiagnosticIncident};
-use crate::shared::domain::tv_identity::DeviceKind;
+use crate::shared::domain::catalog::{parse_deep_link, ActiveApp, AppKind, InputNormalizer};
+use crate::shared::domain::rca::{AppError, DiagnosticIncident, RootCauseCode};
+use crate::shared::domain::tv_identity::{DeviceKind, LgWebOsConfig};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -129,6 +129,113 @@ pub fn firetv_package_for_provider(provider: &str) -> Option<&'static str> {
     }
 }
 
+pub fn webos_app_id_for_provider(provider: &str) -> Option<&'static str> {
+    match provider {
+        "youtube" => Some("youtube.leanback.v4"),
+        "netflix" => Some("netflix"),
+        "prime_video" => Some("amazon"),
+        "disney_plus" => Some("com.disney.disneyplus-prod"),
+        "spotify" => Some("spotify-beehive"),
+        _ => None,
+    }
+}
+
+fn require_webos_cfg<'a>(
+    state: &AppState,
+    dev: &'a DeviceRuntimeState,
+) -> Result<&'a LgWebOsConfig, AppError> {
+    match dev.webos_config.as_ref() {
+        Some(cfg) if cfg.has_client_key() => Ok(cfg),
+        _ => {
+            let inc = DiagnosticIncident::webos_pairing_required(format!(
+                "La TV LG '{}' requiere vinculación (client-key) para acceder a apps y entradas.",
+                dev.id
+            ))
+            .with_device_room(dev.room.clone());
+            state.record_and_emit_rca(inc.clone());
+            Err(inc.into())
+        }
+    }
+}
+
+/// Normalizes an LG webOS external input to its canonical `appId` (e.g. `com.webos.app.hdmi1`)
+/// so `active_app.id === input.id` matches real-time `getForegroundAppInfo` push events.
+pub fn canonicalize_webos_input_id(id: &str, app_id: &str) -> String {
+    let trimmed_app = app_id.trim();
+    if !trimmed_app.is_empty() {
+        return trimmed_app.to_ascii_lowercase();
+    }
+    let upper = id.trim().to_ascii_uppercase();
+    if let Some(num) = upper
+        .strip_prefix("HDMI_")
+        .or_else(|| upper.strip_prefix("HDMI"))
+    {
+        let digits = num.trim();
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            return format!("com.webos.app.hdmi{digits}");
+        }
+    }
+    if let Some(num) = upper
+        .strip_prefix("AV_")
+        .or_else(|| upper.strip_prefix("AV"))
+    {
+        let digits = num.trim();
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            return format!("com.webos.app.av{digits}");
+        }
+    }
+    if matches!(upper.as_str(), "LIVETV" | "TV" | "DTV" | "TUNER") {
+        return "com.webos.app.livetv".to_string();
+    }
+    id.trim().to_ascii_lowercase()
+}
+
+fn normalize_webos_input_label(canonical_id: &str, raw_label: &str) -> String {
+    let lower = canonical_id.to_ascii_lowercase();
+    if let Some(port) = lower.strip_prefix("com.webos.app.hdmi") {
+        let synthetic_id = format!("tvinput.hdmi{port}");
+        return InputNormalizer::normalize_name(&synthetic_id, &AppKind::TvInput, raw_label);
+    }
+    if lower == "com.webos.app.av1" {
+        return InputNormalizer::normalize_name("tvinput.av1", &AppKind::TvInput, raw_label);
+    }
+    if lower == "com.webos.app.livetv" {
+        return InputNormalizer::normalize_name("tvinput.dtv", &AppKind::TvInput, raw_label);
+    }
+    let cleaned = InputNormalizer::clean_whitespace(raw_label);
+    if cleaned.is_empty() {
+        canonical_id.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Translates either canonical `com.webos.app.hdmi1..4` or short `HDMI_1..4` (and AV) into `switchInput` ID.
+pub fn webos_switch_input_id(app_id: &str) -> Option<String> {
+    let lower = app_id.trim().to_ascii_lowercase();
+    if let Some(num) = lower.strip_prefix("com.webos.app.hdmi") {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("HDMI_{num}"));
+        }
+    }
+    if let Some(num) = lower.strip_prefix("hdmi_") {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("HDMI_{num}"));
+        }
+    }
+    if let Some(num) = lower.strip_prefix("com.webos.app.av") {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("AV_{num}"));
+        }
+    }
+    if let Some(num) = lower.strip_prefix("av_") {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("AV_{num}"));
+        }
+    }
+    None
+}
+
 async fn get_apps(
     State(state): State<Arc<AppState>>,
     Query(query): Query<DeviceQuery>,
@@ -242,6 +349,126 @@ async fn get_apps(
                 hidden,
             }))
         }
+        DeviceKind::LgWebOs => {
+            let cfg = require_webos_cfg(&state, &dev)?;
+            let (ext_res, lp_res) = tokio::join!(
+                state.webos.get_external_inputs(ip, cfg),
+                state.webos.list_launch_points(ip, cfg),
+            );
+            if let Err(ref err) = ext_res {
+                if err.incident().code == RootCauseCode::WebOsPairingRequired {
+                    state.record_and_emit_rca(
+                        err.incident().clone().with_device_room(dev.room.clone()),
+                    );
+                    return Err(ext_res.unwrap_err());
+                }
+            }
+            let ext_inputs = ext_res.unwrap_or_default();
+            let launch_points = match lp_res {
+                Ok(lps) => lps,
+                Err(err) => {
+                    state.record_and_emit_rca(
+                        err.incident().clone().with_device_room(dev.room.clone()),
+                    );
+                    return Err(err);
+                }
+            };
+
+            let mut icon_urls = state.webos_icon_urls.write().await;
+            let mut inputs = Vec::with_capacity(ext_inputs.len() + 1);
+            let mut input_ids = HashSet::new();
+
+            for inp in ext_inputs {
+                let canonical_id = canonicalize_webos_input_id(&inp.id, &inp.app_id);
+                if !input_ids.insert(canonical_id.clone()) {
+                    continue;
+                }
+                let icon_key = format!("webos_{canonical_id}");
+                if let Some(uri) = inp.icon_url.as_deref().filter(|u| !u.trim().is_empty()) {
+                    icon_urls.insert(icon_key.clone(), uri.to_string());
+                }
+                let raw_name = if inp.label.trim().is_empty() {
+                    inp.id.clone()
+                } else {
+                    inp.label.clone()
+                };
+                let name = normalize_webos_input_label(&canonical_id, &raw_name);
+                let is_fav = fav_set.contains(canonical_id.as_str());
+                inputs.push(InputItemDto {
+                    id: canonical_id,
+                    name,
+                    raw_name,
+                    item_type: "tvin".to_string(),
+                    icon_url: format!("/api/icons/{icon_key}"),
+                    favorite: is_fav,
+                });
+            }
+
+            let mut apps = Vec::with_capacity(launch_points.len());
+            for lp in launch_points {
+                let app_id_lower = lp.app_id.trim().to_ascii_lowercase();
+                if app_id_lower == "com.webos.app.livetv" {
+                    if input_ids.insert(app_id_lower.clone()) {
+                        let icon_key = format!("webos_{app_id_lower}");
+                        if let Some(uri) = lp
+                            .large_icon_url
+                            .as_deref()
+                            .or(lp.icon_url.as_deref())
+                            .filter(|u| !u.trim().is_empty())
+                        {
+                            icon_urls.insert(icon_key.clone(), uri.to_string());
+                        }
+                        let raw_name = lp.title.clone();
+                        let name = normalize_webos_input_label(&app_id_lower, &raw_name);
+                        let is_fav = fav_set.contains(app_id_lower.as_str());
+                        inputs.push(InputItemDto {
+                            id: app_id_lower,
+                            name,
+                            raw_name,
+                            item_type: "tvin".to_string(),
+                            icon_url: format!("/api/icons/{icon_key}"),
+                            favorite: is_fav,
+                        });
+                    }
+                    continue;
+                }
+
+                if !lp.visible
+                    || app_id_lower == "com.webos.app.home"
+                    || input_ids.contains(&app_id_lower)
+                {
+                    continue;
+                }
+
+                let icon_key = format!("webos_{}", lp.app_id);
+                if let Some(uri) = lp
+                    .large_icon_url
+                    .as_deref()
+                    .or(lp.icon_url.as_deref())
+                    .filter(|u| !u.trim().is_empty())
+                {
+                    icon_urls.insert(icon_key.clone(), uri.to_string());
+                }
+                let is_fav = fav_set.contains(lp.app_id.as_str());
+                let is_hidden = hidden_set.contains(lp.app_id.as_str());
+                apps.push(AppItemDto {
+                    id: lp.app_id,
+                    name: InputNormalizer::clean_whitespace(&lp.title),
+                    item_type: "appl".to_string(),
+                    version: None,
+                    icon_url: format!("/api/icons/{icon_key}"),
+                    favorite: is_fav,
+                    hidden: is_hidden,
+                });
+            }
+
+            Ok(Json(AppsCatalogResponse {
+                inputs,
+                apps,
+                favorites,
+                hidden,
+            }))
+        }
     }
 }
 
@@ -262,6 +489,21 @@ async fn get_tv_channels(
             dev.id
         )))
     })?;
+
+    if dev.kind == DeviceKind::LgWebOs {
+        let cfg = require_webos_cfg(&state, &dev)?;
+        let raw_channels = state.webos.get_channels(ip, cfg).await?;
+        let channels = raw_channels
+            .into_iter()
+            .map(|ch| TvChannelDto {
+                number: ch.channel_number,
+                name: ch.channel_name,
+                channel_type: ch.channel_type.unwrap_or_else(|| "air-digital".to_string()),
+                signal_quality: None,
+            })
+            .collect();
+        return Ok(Json(TvChannelsResponse { channels }));
+    }
 
     let raw_channels = state.ecp.get_tv_channels(ip).await?;
     let channels = raw_channels
@@ -342,6 +584,45 @@ async fn get_icon(
             .and_then(|c| c.client_token.as_deref());
 
         let asset = state.firetv.download_icon(ip, token, &icon_uri).await?;
+        let _ = state.storage.put_cached_icon(&app_id, &asset).await;
+        return Ok(icon_response(asset.bytes, &asset.content_type));
+    }
+
+    if app_id.starts_with("webos_") {
+        let icon_uri = {
+            let map = state.webos_icon_urls.read().await;
+            map.get(&app_id).cloned()
+        }
+        .ok_or_else(|| {
+            AppError::from(DiagnosticIncident::webos_ws_disconnected(
+                "/api/icons",
+                format!("No se encontró URI de icono para '{app_id}' (recarga GET /api/apps)."),
+            ))
+        })?;
+
+        let webos_dev = {
+            let reg = state.registry.read().await;
+            reg.active()
+                .filter(|d| d.kind == DeviceKind::LgWebOs)
+                .or_else(|| reg.devices.iter().find(|d| d.kind == DeviceKind::LgWebOs))
+                .cloned()
+        }
+        .ok_or_else(|| {
+            AppError::from(DiagnosticIncident::device_not_found(
+                "No hay ninguna TV LG webOS configurada para descargar el icono.",
+            ))
+        })?;
+
+        let ip = webos_dev.ip.ok_or_else(|| {
+            AppError::from(DiagnosticIncident::device_not_found(
+                "La TV LG webOS no tiene IP configurada.",
+            ))
+        })?;
+
+        let asset = state
+            .webos
+            .download_icon(ip, webos_dev.webos_config.as_ref(), &icon_uri)
+            .await?;
         let _ = state.storage.put_cached_icon(&app_id, &asset).await;
         return Ok(icon_response(asset.bytes, &asset.content_type));
     }
@@ -436,6 +717,63 @@ async fn post_launch(
                     name: app_id.clone(),
                     kind: Some(AppKind::App),
                     app_type: Some("appl".to_string()),
+                    ui_location: None,
+                });
+            }
+        }
+        DeviceKind::LgWebOs => {
+            let cfg = require_webos_cfg(&state, &dev)?;
+            let params_map = body.map(|Json(req)| req.params).unwrap_or_default();
+
+            let canonical_launched = if app_id.eq_ignore_ascii_case("com.webos.app.livetv")
+                || app_id.eq_ignore_ascii_case("tvinput.dtv")
+            {
+                if let Some(ch) = params_map
+                    .get("ch")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    state.webos.open_channel(ip, cfg, ch).await?;
+                } else {
+                    state
+                        .webos
+                        .launch_app(ip, cfg, "com.webos.app.livetv", None)
+                        .await?;
+                }
+                "com.webos.app.livetv".to_string()
+            } else if let Some(input_id) = webos_switch_input_id(&app_id) {
+                let canonical = canonicalize_webos_input_id(&input_id, "");
+                if state.webos.switch_input(ip, cfg, &input_id).await.is_err() {
+                    state.webos.launch_app(ip, cfg, &canonical, None).await?;
+                }
+                canonical
+            } else {
+                let params_json = if params_map.is_empty() {
+                    None
+                } else {
+                    serde_json::to_value(&params_map).ok()
+                };
+                state
+                    .webos
+                    .launch_app(ip, cfg, &app_id, params_json)
+                    .await?;
+                app_id.clone()
+            };
+
+            let mut reg = state.registry.write().await;
+            if let Some(d) = reg.get_mut(&dev.id) {
+                let is_input = canonical_launched.starts_with("com.webos.app.hdmi")
+                    || canonical_launched.starts_with("com.webos.app.av")
+                    || canonical_launched == "com.webos.app.livetv";
+                d.active_app = Some(ActiveApp {
+                    id: Some(canonical_launched.clone()),
+                    name: canonical_launched,
+                    kind: Some(if is_input {
+                        AppKind::TvInput
+                    } else {
+                        AppKind::App
+                    }),
+                    app_type: Some(if is_input { "tvin" } else { "appl" }.to_string()),
                     ui_location: None,
                 });
             }
@@ -554,6 +892,73 @@ async fn post_deeplink(
             Ok(Json(DeepLinkResponse {
                 ok: true,
                 app_id: pkg.to_string(),
+                content_id: target.content_id,
+                media_type: target.media_type,
+            }))
+        }
+        DeviceKind::LgWebOs => {
+            let webos_app = webos_app_id_for_provider(&target.provider).ok_or_else(|| {
+                AppError::from(DiagnosticIncident::unsupported_deep_link(
+                    &req.url,
+                    format!(
+                        "Proveedor '{}' sin app nativa LG webOS mapeada.",
+                        target.provider
+                    ),
+                ))
+            })?;
+            let cfg = require_webos_cfg(&state, &dev)?.clone();
+
+            let is_online_and_on = dev.online && dev.power_mode.is_on();
+            let ip = if is_online_and_on {
+                dev.ip.ok_or_else(|| {
+                    AppError::from(DiagnosticIncident::device_not_found(
+                        "La TV LG webOS no tiene IP configurada.",
+                    ))
+                })?
+            } else {
+                let (woke_ip, _mode, _wol) =
+                    power::webos_smart_wake(&state, Some(&dev.id)).await?;
+                woke_ip
+            };
+
+            let params = match target.provider.as_str() {
+                "youtube" => serde_json::json!({
+                    "contentTarget": format!("https://www.youtube.com/watch?v={}", target.content_id)
+                }),
+                "netflix" => serde_json::json!({
+                    "contentTarget": format!("m=https://www.netflix.com/watch/{}", target.content_id)
+                }),
+                "spotify" => serde_json::json!({
+                    "contentTarget": target.content_id
+                }),
+                _ => serde_json::json!({
+                    "contentTarget": req.url.trim(),
+                    "contentId": target.content_id
+                }),
+            };
+
+            state
+                .webos
+                .launch_app(ip, &cfg, webos_app, Some(params))
+                .await?;
+
+            {
+                let mut reg = state.registry.write().await;
+                if let Some(d) = reg.get_mut(&dev.id) {
+                    d.active_app = Some(ActiveApp {
+                        id: Some(webos_app.to_string()),
+                        name: target.provider.clone(),
+                        kind: Some(AppKind::App),
+                        app_type: Some("appl".to_string()),
+                        ui_location: None,
+                    });
+                }
+            }
+
+            state.notify_user_activity();
+            Ok(Json(DeepLinkResponse {
+                ok: true,
+                app_id: webos_app.to_string(),
                 content_id: target.content_id,
                 media_type: target.media_type,
             }))

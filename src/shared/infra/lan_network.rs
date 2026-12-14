@@ -11,7 +11,7 @@ use tokio::sync::Semaphore;
 
 use crate::shared::domain::rca::{AppError, DiagnosticIncident};
 use crate::shared::domain::tv_identity::{MacAddress, PrivateIpv4};
-use crate::shared::ports::{DialDeviceDesc, LanDiscoveryPort};
+use crate::shared::ports::{DialDeviceDesc, LanDiscoveryPort, WebOsDiscoveryDesc};
 
 const SSDP_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const SSDP_PORT: u16 = 1900;
@@ -19,6 +19,11 @@ const SSDP_M_SEARCH_ROKU: &[u8] =
     b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: roku:ecp\r\n\r\n";
 const SSDP_M_SEARCH_DIAL: &[u8] =
     b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:dial-multiscreen-org:service:dial:1\r\n\r\n";
+
+const SSDP_M_SEARCH_WEBOS: &[u8] =
+    b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:lge-com:service:webos-second-screen:1\r\n\r\n";
+const SSDP_M_SEARCH_ROOTDEVICE: &[u8] =
+    b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: upnp:rootdevice\r\n\r\n";
 
 pub struct SystemLanDiscovery {
     http_client: Client,
@@ -206,6 +211,111 @@ impl LanDiscoveryPort for SystemLanDiscovery {
         Ok(results)
     }
 
+    async fn ssdp_discover_webos(
+        &self,
+        local_ip: Option<Ipv4Addr>,
+        timeout_ms: u64,
+    ) -> Result<Vec<WebOsDiscoveryDesc>, AppError> {
+        let udp = Self::build_ssdp_udp(local_ip)?;
+        let dest = SocketAddr::V4(SocketAddrV4::new(SSDP_MULTICAST_ADDR, SSDP_PORT));
+        for pkt in [
+            SSDP_M_SEARCH_WEBOS,
+            SSDP_M_SEARCH_DIAL,
+            SSDP_M_SEARCH_ROOTDEVICE,
+        ] {
+            let _ = udp.send_to(pkt, dest).await;
+        }
+
+        let mut hits: HashMap<PrivateIpv4, WebOsDiscoveryDesc> = HashMap::new();
+        let mut buf = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, udp.recv_from(&mut buf)).await {
+                Ok(Ok((len, peer))) => {
+                    let text = String::from_utf8_lossy(&buf[..len]);
+                    let ip_opt = extract_location_ipv4(&text).or_else(|| match peer.ip() {
+                        IpAddr::V4(v4) => Some(v4),
+                        IpAddr::V6(_) => None,
+                    });
+                    let Some(v4) = ip_opt else { continue };
+                    let Ok(private_ip) = PrivateIpv4::new(v4) else {
+                        continue;
+                    };
+                    let hit = parse_webos_ssdp_response(private_ip, &text);
+                    match hits.get_mut(&private_ip) {
+                        Some(existing) => merge_webos_desc(existing, hit),
+                        None => {
+                            hits.insert(private_ip, hit);
+                        }
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+
+        let mut results = Vec::with_capacity(hits.len());
+        for (ip, mut desc) in hits {
+            if let Some(loc) = desc.location_url.clone() {
+                let safe_to_fetch = url::Url::parse(&loc)
+                    .ok()
+                    .and_then(|u| u.host_str().and_then(|h| h.parse::<Ipv4Addr>().ok()))
+                    .is_some_and(|v4| PrivateIpv4::new(v4).is_ok());
+                if safe_to_fetch {
+                    if let Ok(resp) = self.http_client.get(&loc).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(xml) = resp.text().await {
+                                if let Some(parsed) = parse_webos_upnp_xml(ip, &loc, &xml) {
+                                    merge_webos_desc(&mut desc, parsed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if desc.is_lg_webos() {
+                results.push(desc);
+            }
+        }
+        Ok(results)
+    }
+
+    async fn arp_lookup_by_ip(&self, ip: PrivateIpv4) -> Result<Option<MacAddress>, AppError> {
+        let ip_str = ip.to_string();
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(contents) = tokio::fs::read_to_string("/proc/net/arp").await {
+                return Ok(parse_linux_proc_arp_by_ip(&contents, &ip_str));
+            }
+            Ok(None)
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let output = tokio::process::Command::new("arp")
+                .arg("-a")
+                .arg(&ip_str)
+                .output()
+                .await
+                .map_err(|e| {
+                    AppError::from(DiagnosticIncident::ecp_request_failed(
+                        "arp -a",
+                        e.to_string(),
+                    ))
+                })?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            Ok(parse_windows_arp_by_ip(&stdout, &ip_str))
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = ip_str;
+            Ok(None)
+        }
+    }
+
     async fn arp_lookup_by_mac(&self, mac: &MacAddress) -> Result<Option<PrivateIpv4>, AppError> {
         let target_mac = mac.to_string();
 
@@ -327,6 +437,116 @@ fn extract_wakeup_mac(ssdp_response: &str) -> Option<String> {
     None
 }
 
+/// Decodes `%XX` percent-encoded UTF-8 (e.g. `LG%20OLED55C3` -> `LG OLED55C3`).
+pub fn percent_decode_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(b) = u8::from_str_radix(hex, 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
+/// Parses one SSDP response (any of webos-second-screen / dial / rootdevice) into a partial descriptor.
+pub fn parse_webos_ssdp_response(ip: PrivateIpv4, response: &str) -> WebOsDiscoveryDesc {
+    let st = extract_ssdp_header(response, "st").unwrap_or_default();
+    let server = extract_ssdp_header(response, "server").unwrap_or_default();
+    let location_url = extract_ssdp_header(response, "location");
+    let dlna_name = extract_ssdp_header(response, "DLNADeviceName.lge.com")
+        .map(|v| percent_decode_utf8(&v))
+        .filter(|s| !s.is_empty());
+    let lglink_name = extract_ssdp_header(response, "LGLINK-NAME")
+        .map(|v| percent_decode_utf8(&v))
+        .filter(|s| !s.is_empty());
+    let is_lg_st = st.contains("lge-com:service:webos-second-screen");
+    let is_lg_server = {
+        let s = server.to_ascii_lowercase();
+        s.contains("webos") || s.contains("lge")
+    };
+    let manufacturer = if is_lg_st || is_lg_server || dlna_name.is_some() || lglink_name.is_some() {
+        Some("LG Electronics".to_string())
+    } else {
+        None
+    };
+    WebOsDiscoveryDesc {
+        ip,
+        location_url,
+        friendly_name: dlna_name.or(lglink_name),
+        manufacturer,
+        model_name: None,
+        model_number: None,
+        udn: extract_ssdp_header(response, "usn")
+            .and_then(|u| u.split("::").next().map(ToString::to_string)),
+        wakeup_mac: extract_wakeup_mac(response),
+    }
+}
+
+/// Merges `other` into `base`, preferring existing non-empty values but upgrading placeholder names.
+pub fn merge_webos_desc(base: &mut WebOsDiscoveryDesc, other: WebOsDiscoveryDesc) {
+    if base.location_url.is_none() {
+        base.location_url = other.location_url;
+    }
+    // UPnP XML friendlyName (`[LG] webOS TV ...`) is more descriptive than header names.
+    if let Some(name) = other
+        .friendly_name
+        .filter(|n| base.friendly_name.is_none() || n.contains("webOS"))
+    {
+        base.friendly_name = Some(name);
+    }
+    if base.manufacturer.is_none() {
+        base.manufacturer = other.manufacturer;
+    }
+    if base.model_name.is_none() {
+        base.model_name = other.model_name;
+    }
+    if base.model_number.is_none() {
+        base.model_number = other.model_number;
+    }
+    if base.udn.is_none() {
+        base.udn = other.udn;
+    }
+    if base.wakeup_mac.is_none() {
+        base.wakeup_mac = other.wakeup_mac;
+    }
+}
+
+/// Parses UPnP device description XML served by LG at `http://<ip>:1708/` (or DIAL location).
+pub fn parse_webos_upnp_xml(
+    ip: PrivateIpv4,
+    location_url: &str,
+    xml: &str,
+) -> Option<WebOsDiscoveryDesc> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let text_of = |tag: &str| -> Option<String> {
+        doc.descendants()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(tag))
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    Some(WebOsDiscoveryDesc {
+        ip,
+        location_url: Some(location_url.to_string()),
+        friendly_name: text_of("friendlyName"),
+        manufacturer: text_of("manufacturer"),
+        model_name: text_of("modelName"),
+        model_number: text_of("modelNumber"),
+        udn: text_of("UDN"),
+        wakeup_mac: None,
+    })
+}
+
 pub fn parse_dial_upnp_xml(
     ip: PrivateIpv4,
     location_url: &str,
@@ -371,6 +591,34 @@ fn parse_linux_proc_arp(contents: &str, target_mac_lower: &str) -> Option<Privat
 }
 
 #[allow(dead_code)]
+fn parse_linux_proc_arp_by_ip(contents: &str, target_ip: &str) -> Option<MacAddress> {
+    for line in contents.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 4 && cols[0] == target_ip {
+            if let Ok(mac) = MacAddress::parse(cols[3]) {
+                if mac.octets() != [0u8; 6] {
+                    return Some(mac);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn parse_windows_arp_by_ip(stdout: &str, target_ip: &str) -> Option<MacAddress> {
+    for line in stdout.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 2 && cols[0] == target_ip {
+            if let Ok(mac) = MacAddress::parse(cols[1]) {
+                return Some(mac);
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
 fn parse_windows_arp(stdout: &str, target_mac_lower: &str) -> Option<PrivateIpv4> {
     for line in stdout.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -405,6 +653,61 @@ Interface: 192.168.1.10 --- 0x5
                      192.168.1.100     0x1         0x2         aa:bb:cc:dd:ee:ff     *        eth0\n";
         let found_linux = parse_linux_proc_arp(linux, "aa:bb:cc:dd:ee:ff").unwrap();
         assert_eq!(found_linux.to_string(), "192.168.1.100");
+    }
+
+    #[test]
+    fn parses_arp_by_ip_on_windows_and_linux() {
+        let win = "  192.168.1.1           11-22-33-44-55-66     dynamic\n  192.168.1.120         aa-bb-cc-dd-ee-0f     dynamic\n";
+        let m = parse_windows_arp_by_ip(win, "192.168.1.120").unwrap();
+        assert_eq!(m.to_string(), "aa:bb:cc:dd:ee:0f");
+        assert!(parse_windows_arp_by_ip(win, "192.168.1.121").is_none());
+
+        let linux = "IP address       HW type     Flags       HW address            Mask     Device\n\
+                     192.168.1.120     0x1         0x2         aa:bb:cc:dd:ee:0f     *        wlan0\n\
+                     192.168.1.130     0x1         0x0         00:00:00:00:00:00     *        wlan0\n";
+        assert_eq!(
+            parse_linux_proc_arp_by_ip(linux, "192.168.1.120")
+                .unwrap()
+                .to_string(),
+            "aa:bb:cc:dd:ee:0f"
+        );
+        assert!(parse_linux_proc_arp_by_ip(linux, "192.168.1.130").is_none());
+    }
+
+    #[test]
+    fn parses_webos_ssdp_headers_and_upnp_xml_and_percent_decoding() {
+        assert_eq!(percent_decode_utf8("LG%20OLED55C3"), "LG OLED55C3");
+        assert_eq!(percent_decode_utf8("Sala%20%C3%91"), "Sala Ñ");
+        assert_eq!(percent_decode_utf8("100%"), "100%");
+
+        let ip = PrivateIpv4::parse("192.168.1.120").unwrap();
+        let resp = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.120:1708/\r\nST: urn:lge-com:service:webos-second-screen:1\r\nUSN: uuid:abc-123::urn:lge-com:service:webos-second-screen:1\r\nDLNADeviceName.lge.com: LG%20OLED55C3\r\nWAKEUP: MAC=AA:BB:CC:DD:EE:0F;Timeout=60\r\n\r\n";
+        let mut desc = parse_webos_ssdp_response(ip, resp);
+        assert_eq!(desc.friendly_name.as_deref(), Some("LG OLED55C3"));
+        assert_eq!(desc.wakeup_mac.as_deref(), Some("aa:bb:cc:dd:ee:0f"));
+        assert_eq!(desc.udn.as_deref(), Some("uuid:abc-123"));
+        assert!(desc.is_lg_webos());
+
+        let xml = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0"><device>
+<friendlyName>[LG] webOS TV OLED55C3PSA</friendlyName>
+<manufacturer>LG Electronics</manufacturer>
+<modelName>LG TV</modelName>
+<modelNumber>OLED55C3PSA</modelNumber>
+<UDN>uuid:abc-123</UDN>
+</device></root>"#;
+        let parsed = parse_webos_upnp_xml(ip, "http://192.168.1.120:1708/", xml).unwrap();
+        merge_webos_desc(&mut desc, parsed);
+        assert_eq!(desc.friendly_name.as_deref(), Some("[LG] webOS TV OLED55C3PSA"));
+        assert_eq!(desc.model_number.as_deref(), Some("OLED55C3PSA"));
+        assert_eq!(desc.manufacturer.as_deref(), Some("LG Electronics"));
+
+        // Non-LG UPnP rootdevice (e.g. router) must not be flagged
+        let other = parse_webos_ssdp_response(
+            ip,
+            "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:5000/desc.xml\r\nST: upnp:rootdevice\r\nSERVER: Linux UPnP/1.0\r\n\r\n",
+        );
+        assert!(!other.is_lg_webos());
     }
 
     #[test]

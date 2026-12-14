@@ -13,6 +13,9 @@ export const DEFAULT_ROKU_CAPABILITIES = Object.freeze({
   supports_deep_links: true,
   requires_pairing_pin: false,
   supports_adb_telemetry: false,
+  supports_pointer_cursor: false,
+  supports_screen_off_audio: false,
+  supports_push_telemetry: false,
 });
 
 /**
@@ -331,4 +334,22 @@ export function formatCountdown(totalSeconds) {
   const s = secs % 60;
   const pad = (n) => String(n).padStart(2, '0');
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+/**
+ * Formats `tv.active_channel` cleanly whether it is a string/number (Roku)
+ * or an object `{ number, name, id }` (LG webOS SSE state).
+ */
+export function formatActiveChannel(ch) {
+  if (!ch) return '';
+  if (typeof ch === 'string' || typeof ch === 'number') {
+    return String(ch).trim();
+  }
+  if (typeof ch === 'object') {
+    const num = ch.number != null ? String(ch.number).trim() : '';
+    const name = ch.name != null ? String(ch.name).trim() : '';
+    if (num && name) return `${num} ${name}`;
+    return num || name || (ch.id != null ? String(ch.id).trim() : '');
+  }
+  return '';
 }

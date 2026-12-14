@@ -8,7 +8,7 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="description" content="Hub Multi-TV 24/7 para Roku TV y Amazon Fire TV Stick">
+  <meta name="description" content="Hub Multi-TV 24/7 para Roku TV, Amazon Fire TV Stick y LG webOS TV">
   <title>Control Multi-TV — Hub LAN</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
@@ -160,7 +160,7 @@
           <button type="button" class="pill-btn" data-key="Back" aria-label="Atrás">
             <span aria-hidden="true">↩</span> Atrás
           </button>
-          <button type="button" class="pill-btn pill-btn--accent" data-key="Home" aria-label="Inicio Roku">
+          <button type="button" class="pill-btn pill-btn--accent" data-key="Home" aria-label="Inicio TV">
             <span aria-hidden="true">⌂</span> Inicio
           </button>
           <button type="button" class="pill-btn" data-key="Info" id="btn-remote-info" aria-label="Opciones asterisco">
@@ -168,6 +168,10 @@
           </button>
           <button type="button" class="pill-btn" data-key="InstantReplay" aria-label="Repetir 10 segundos">
             <span aria-hidden="true">↺</span> -10s
+          </button>
+          <button type="button" class="pill-btn pill-btn--screen-off" id="btn-screen-off" aria-pressed="false" aria-label="Solo Audio: apagar pantalla manteniendo el sonido" hidden>
+            <span aria-hidden="true" id="btn-screen-off-icon">🌙</span>
+            <span id="btn-screen-off-label">Solo Audio</span>
           </button>
         </div>
 
@@ -203,18 +207,29 @@
             <p class="helper-text">Mantén pulsada una dirección para desplazarte rápido (watchdog 2.5 s).</p>
           </div>
 
-          <!-- Gesture Trackpad -->
+          <!-- Gesture & Magic Remote Dual Trackpad -->
           <div class="trackpad-container" id="trackpad-view" hidden>
+            <div class="segmented trackpad-submode" id="trackpad-submode-bar" role="group" aria-label="Submodo de Trackpad" hidden>
+              <button type="button" class="segmented__btn is-active" id="btn-trackpad-magic" data-trackpad-submode="magic" aria-pressed="true">🖱 Cursor Magic</button>
+              <button type="button" class="segmented__btn" id="btn-trackpad-dpad" data-trackpad-submode="dpad" aria-pressed="false">✥ Gestos D-Pad</button>
+            </div>
             <div class="trackpad-surface" id="trackpad-surface" tabindex="0" role="application" aria-label="Superficie táctil: desliza para navegar, toca para OK">
               <span class="trackpad-surface__hint" id="trackpad-feedback">Desliza ↑ ↓ ← → · Toca para OK</span>
             </div>
-            <p class="helper-text">En PC también puedes usar Flechas, Enter, Backspace, Espacio y M.</p>
+            <div class="magic-helper-strip" id="trackpad-magic-strip" role="group" aria-label="Controles rápidos de Cursor Magic" hidden>
+              <button type="button" class="pill-btn" id="btn-magic-scroll-up" aria-label="Desplazar rueda hacia arriba">🎡 Scroll ↑</button>
+              <button type="button" class="pill-btn pill-btn--accent" id="btn-magic-click" aria-label="Clic primario del cursor">🖱 Clic</button>
+              <button type="button" class="pill-btn" id="btn-magic-scroll-down" aria-label="Desplazar rueda hacia abajo">🎡 Scroll ↓</button>
+            </div>
+            <p class="helper-text" id="trackpad-helper-text">En PC también puedes usar Flechas, Enter, Backspace, Espacio y M.</p>
           </div>
 
           <!-- Media Transport Row -->
           <div class="media-row" role="group" aria-label="Controles de reproducción">
             <button type="button" class="media-btn" data-key="Rev" aria-label="Retroceder">⏪</button>
-            <button type="button" class="media-btn media-btn--primary" data-key="Play" aria-label="Reproducir o pausar">⏯</button>
+            <button type="button" class="media-btn media-btn--primary" id="btn-media-playpause" data-key="Play" aria-label="Reproducir o pausar">⏯</button>
+            <button type="button" class="media-btn media-btn--primary" id="btn-media-play-only" data-key="MediaPlay" aria-label="Reproducir" hidden>▶</button>
+            <button type="button" class="media-btn media-btn--primary" id="btn-media-pause-only" data-key="Pause" aria-label="Pausar" hidden>⏸</button>
             <button type="button" class="media-btn" data-key="Fwd" aria-label="Avanzar">⏩</button>
           </div>
         </div>
@@ -625,7 +640,7 @@
       <!-- STEP 1: Choose your TV -->
       <div class="wizard-step" id="setup-step-1">
         <div class="wizard-step__head">
-          <span class="wizard-step__prompt">Toca la TV o Fire TV que quieres controlar:</span>
+          <span class="wizard-step__prompt">Toca la TV que quieres controlar:</span>
           <button type="button" class="btn btn--ghost btn--sm" id="btn-setup-scan">↻ Volver a buscar</button>
         </div>
 
@@ -637,8 +652,9 @@
           <summary>¿No aparece tu TV? Ingresar IP manualmente</summary>
           <div class="wizard-disclosure__body">
             <div class="setup-kind-row" role="group" aria-label="Tipo de dispositivo manual">
-              <button type="button" class="chip-btn is-active" id="setup-kind-roku" data-setup-kind="roku_ecp" aria-pressed="true">📺 Roku TV</button>
-              <button type="button" class="chip-btn" id="setup-kind-firetv" data-setup-kind="fire_tv" aria-pressed="false">🔥 Fire TV Stick</button>
+              <button type="button" class="chip-btn is-active" id="setup-kind-roku" data-setup-kind="roku_ecp" data-manual-kind="roku_ecp" aria-pressed="true">📺 Roku TV</button>
+              <button type="button" class="chip-btn" id="setup-kind-firetv" data-setup-kind="fire_tv" data-manual-kind="fire_tv" aria-pressed="false">🔥 Fire TV</button>
+              <button type="button" class="chip-btn" id="setup-kind-webos" data-setup-kind="lg_webos" data-manual-kind="lg_webos" aria-pressed="false">✨ LG webOS</button>
             </div>
             <div class="setup-manual-row">
               <input type="text" class="text-input" id="setup-manual-ip" placeholder="Ej. 192.168.1.105" inputmode="decimal">
@@ -698,6 +714,32 @@
             <button type="button" class="btn btn--primary btn--sm" id="btn-firetv-pin-verify" hidden>Verificar</button>
           </div>
           <p class="wizard-tip">💡 Consejo: conecta el Fire TV Stick al enchufe de pared (no al USB de la TV) para poder encenderla desde aquí.</p>
+        </div>
+
+        <!-- LG webOS Dual Pairing Card (Mode A: 1-Touch TV Prompt / Mode B: 8-Digit PIN) -->
+        <div class="wizard-pin-card wizard-pin-card--webos" id="setup-webos-card" hidden>
+          <div class="wizard-pin-card__head">
+            <div>
+              <strong id="setup-webos-title">Vincular TV LG webOS</strong>
+              <p class="helper-text" id="setup-webos-hint">Mira tu TV LG y pulsa <strong>Aceptar</strong> con tu control remoto…</p>
+            </div>
+            <span class="ecp-pill ecp-pill--warn" id="setup-webos-status">Esperando TV…</span>
+          </div>
+
+          <div class="wizard-pin-row" id="setup-webos-prompt-row">
+            <button type="button" class="btn btn--ghost btn--sm" id="btn-webos-retry-prompt">↻ Reintentar aviso en TV</button>
+          </div>
+
+          <div class="wizard-pin-row" id="setup-webos-pin-row" hidden>
+            <input type="text" class="text-input wizard-pin-input wizard-pin-input--webos" id="setup-webos-pin" placeholder="• • • • • • • •" inputmode="numeric" maxlength="8" pattern="[0-9]{8}" autocomplete="one-time-code" aria-label="Código PIN de 8 dígitos de LG webOS">
+            <button type="button" class="btn btn--ghost btn--sm" id="btn-webos-pin-retry">↻ Nuevo PIN</button>
+          </div>
+
+          <div class="wizard-webos-toggle-row">
+            <button type="button" class="wizard-link-btn" id="btn-webos-toggle-mode">¿Tu TV muestra un código PIN de 8 dígitos?</button>
+          </div>
+
+          <p class="wizard-tip">💡 Para encender la TV desde el celular cuando esté apagada, activa &quot;Encendido de TV con móvil (Wi-Fi)&quot; en Configuración → General → Dispositivos externos.</p>
         </div>
 
         <!-- Technical Advanced Settings (Collapsed & Clean) -->

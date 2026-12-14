@@ -240,6 +240,71 @@ impl PowerMode {
 pub enum DeviceKind {
     RokuEcp,
     FireTv,
+    #[serde(rename = "lg_webos")]
+    LgWebOs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LgWebOsPairingType {
+    #[default]
+    Prompt,
+    Pin,
+}
+
+pub fn default_webos_port() -> u16 {
+    3001
+}
+
+pub fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LgWebOsConfig {
+    #[serde(default)]
+    pub client_key: Option<String>,
+    #[serde(default = "default_webos_port")]
+    pub port: u16,
+    #[serde(default = "default_true")]
+    pub use_ssl: bool,
+    #[serde(default)]
+    pub pairing_type: LgWebOsPairingType,
+    #[serde(default)]
+    pub sw_version: Option<String>,
+    #[serde(default = "default_true")]
+    pub mobile_tv_on_confirmed: bool,
+}
+
+impl Default for LgWebOsConfig {
+    fn default() -> Self {
+        Self {
+            client_key: None,
+            port: 3001,
+            use_ssl: true,
+            pairing_type: LgWebOsPairingType::Prompt,
+            sw_version: None,
+            mobile_tv_on_confirmed: true,
+        }
+    }
+}
+
+impl LgWebOsConfig {
+    pub fn has_client_key(&self) -> bool {
+        self.client_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|k| !k.is_empty())
+    }
+
+    /// Sanitized version for `DeviceSummary` (SSE / `GET /api/devices`) without exposing the secret `client_key`.
+    pub fn redacted_for_summary(&self) -> Self {
+        let mut copy = self.clone();
+        if copy.has_client_key() {
+            copy.client_key = Some("***paired***".to_string());
+        }
+        copy
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -297,6 +362,12 @@ pub struct DeviceCapabilities {
     pub supports_deep_links: bool,
     pub requires_pairing_pin: bool,
     pub supports_adb_telemetry: bool,
+    #[serde(default)]
+    pub supports_pointer_cursor: bool,
+    #[serde(default)]
+    pub supports_screen_off_audio: bool,
+    #[serde(default)]
+    pub supports_push_telemetry: bool,
 }
 
 impl DeviceCapabilities {
@@ -313,6 +384,9 @@ impl DeviceCapabilities {
             supports_deep_links: true,
             requires_pairing_pin: false,
             supports_adb_telemetry: false,
+            supports_pointer_cursor: false,
+            supports_screen_off_audio: false,
+            supports_push_telemetry: false,
         }
     }
 
@@ -342,13 +416,41 @@ impl DeviceCapabilities {
             supports_deep_links: true,
             requires_pairing_pin,
             supports_adb_telemetry: adb_enabled && adb_authorized,
+            supports_pointer_cursor: false,
+            supports_screen_off_audio: false,
+            supports_push_telemetry: false,
         }
     }
 
-    pub fn for_device(kind: DeviceKind, firetv_config: Option<&FireTvConfig>) -> Self {
+    pub fn for_lg_webos(cfg: Option<&LgWebOsConfig>) -> Self {
+        let requires_pairing_pin = !cfg.is_some_and(LgWebOsConfig::has_client_key);
+        Self {
+            supports_wake_on_wlan: true,
+            supports_hdmi_cec_power: false,
+            volume_mode: VolumeCapability::Absolute0To100,
+            supports_hdmi_inputs: true,
+            supports_atsc_channels: true,
+            supports_picture_info_macros: false,
+            supports_key_hold: true,
+            supports_global_search: true,
+            supports_deep_links: true,
+            requires_pairing_pin,
+            supports_adb_telemetry: false,
+            supports_pointer_cursor: true,
+            supports_screen_off_audio: true,
+            supports_push_telemetry: true,
+        }
+    }
+
+    pub fn for_device(
+        kind: DeviceKind,
+        firetv_config: Option<&FireTvConfig>,
+        webos_config: Option<&LgWebOsConfig>,
+    ) -> Self {
         match kind {
             DeviceKind::RokuEcp => Self::for_roku(),
             DeviceKind::FireTv => Self::for_fire_tv(firetv_config),
+            DeviceKind::LgWebOs => Self::for_lg_webos(webos_config),
         }
     }
 }
@@ -416,6 +518,8 @@ pub struct PersistedDeviceEntry {
     pub room: Option<String>,
     #[serde(default)]
     pub firetv_config: Option<FireTvConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webos_config: Option<LgWebOsConfig>,
     #[serde(default)]
     pub favorites: Vec<String>,
     #[serde(default)]
@@ -459,6 +563,7 @@ impl PersistedDevicesFile {
             model_name: v1.model_name,
             room: v1.room,
             firetv_config: None,
+            webos_config: None,
             favorites,
             hidden_apps,
             last_discovery_method: v1.last_discovery_method,
@@ -472,11 +577,12 @@ impl PersistedDevicesFile {
     }
 }
 
-/// Generates a stable lowercase slug ID like `"roku-recamara-principal"` or `"firetv-sala"`.
+/// Generates a stable lowercase slug ID like `"roku-recamara-principal"`, `"firetv-sala"`, or `"webos-sala"`.
 pub fn slugify_device_id(kind: DeviceKind, room: Option<&str>, fallback_suffix: &str) -> String {
     let prefix = match kind {
         DeviceKind::RokuEcp => "roku",
         DeviceKind::FireTv => "firetv",
+        DeviceKind::LgWebOs => "webos",
     };
     let raw_suffix = room
         .map(str::trim)
@@ -604,8 +710,8 @@ mod tests {
     }
 
     #[test]
-    fn device_capabilities_reflect_roku_and_firetv_modes() {
-        let roku = DeviceCapabilities::for_device(DeviceKind::RokuEcp, None);
+    fn device_capabilities_reflect_roku_firetv_and_webos_modes() {
+        let roku = DeviceCapabilities::for_device(DeviceKind::RokuEcp, None, None);
         assert_eq!(roku.volume_mode, VolumeCapability::Absolute0To100);
         assert!(roku.supports_wake_on_wlan);
         assert!(!roku.supports_hdmi_cec_power);
@@ -613,13 +719,17 @@ mod tests {
         assert!(roku.supports_atsc_channels);
         assert!(roku.supports_picture_info_macros);
         assert!(!roku.requires_pairing_pin);
+        assert!(!roku.supports_pointer_cursor);
+        assert!(!roku.supports_screen_off_audio);
+        assert!(!roku.supports_push_telemetry);
 
-        let ftv_unpaired = DeviceCapabilities::for_device(DeviceKind::FireTv, None);
+        let ftv_unpaired = DeviceCapabilities::for_device(DeviceKind::FireTv, None, None);
         assert_eq!(ftv_unpaired.volume_mode, VolumeCapability::UnsupportedIrOnly);
         assert!(ftv_unpaired.supports_hdmi_cec_power);
         assert!(!ftv_unpaired.supports_hdmi_inputs);
         assert!(ftv_unpaired.requires_pairing_pin);
         assert!(!ftv_unpaired.supports_adb_telemetry);
+        assert!(!ftv_unpaired.supports_pointer_cursor);
 
         let ftv_hybrid = DeviceCapabilities::for_device(
             DeviceKind::FireTv,
@@ -631,10 +741,41 @@ mod tests {
                 cec_volume_enabled: true,
                 wall_power_confirmed: true,
             }),
+            None,
         );
         assert_eq!(ftv_hybrid.volume_mode, VolumeCapability::RelativeStepsOnly);
         assert!(!ftv_hybrid.requires_pairing_pin);
         assert!(ftv_hybrid.supports_adb_telemetry);
+
+        let webos_unpaired = DeviceCapabilities::for_device(DeviceKind::LgWebOs, None, None);
+        assert_eq!(webos_unpaired.volume_mode, VolumeCapability::Absolute0To100);
+        assert!(webos_unpaired.supports_wake_on_wlan);
+        assert!(webos_unpaired.supports_hdmi_inputs);
+        assert!(webos_unpaired.supports_atsc_channels);
+        assert!(webos_unpaired.requires_pairing_pin);
+        assert!(webos_unpaired.supports_pointer_cursor);
+        assert!(webos_unpaired.supports_screen_off_audio);
+        assert!(webos_unpaired.supports_push_telemetry);
+
+        let webos_cfg = LgWebOsConfig {
+            client_key: Some("secret-key-999".to_string()),
+            ..Default::default()
+        };
+        let webos_paired =
+            DeviceCapabilities::for_device(DeviceKind::LgWebOs, None, Some(&webos_cfg));
+        assert!(!webos_paired.requires_pairing_pin);
+        assert_eq!(
+            webos_cfg.redacted_for_summary().client_key.as_deref(),
+            Some("***paired***")
+        );
+        assert_eq!(
+            serde_json::to_value(DeviceKind::LgWebOs).unwrap(),
+            serde_json::json!("lg_webos")
+        );
+        assert_eq!(
+            slugify_device_id(DeviceKind::LgWebOs, Some("Sala Principal"), "tv"),
+            "webos-sala-principal"
+        );
     }
 
     #[test]

@@ -74,6 +74,22 @@ html[data-device-theme="firetv"] {
   --accent-glow: rgba(255, 140, 0, 0.42);
 }
 
+/* LG webOS Remote Palette (Obsidian Burgundy + Signature LG webOS Crimson/Magenta) */
+html[data-device-theme="webos"] {
+  --bg-surface: #0e090c;
+  --bg-elevated: #170f14;
+  --bg-interactive: #24161e;
+  --bg-interactive-hover: #301d28;
+
+  --border-subtle: rgba(255, 64, 130, 0.13);
+  --border-strong: rgba(255, 31, 106, 0.30);
+
+  --accent: #e0005a;
+  --accent-bright: #ff3385;
+  --accent-dim: rgba(224, 0, 90, 0.18);
+  --accent-glow: rgba(255, 31, 106, 0.42);
+}
+
 *,
 *::before,
 *::after {

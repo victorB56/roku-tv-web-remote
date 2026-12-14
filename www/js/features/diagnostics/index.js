@@ -16,12 +16,19 @@ const RCA_SEVERITY = {
   FIRETV_REQUEST_FAILED: 'danger',
   FIRETV_VOLUME_UNSUPPORTED: 'info',
   FIRETV_VEGA_OS_UNSUPPORTED: 'danger',
+  WEBOS_PAIRING_REQUIRED: 'danger',
+  WEBOS_PAIRING_REJECTED: 'danger',
+  WEBOS_PIN_INVALID: 'warn',
+  WEBOS_MOBILE_TV_ON_DISABLED: 'warn',
+  WEBOS_TLS_HANDSHAKE_FAILED: 'danger',
+  WEBOS_WS_DISCONNECTED: 'warn',
   FEATURE_UNSUPPORTED_FOR_DEVICE: 'warn',
 };
 
 const DEVICE_KIND_LABELS = {
   roku_ecp: 'Roku TV',
   fire_tv: 'Fire TV Stick',
+  lg_webos: 'LG webOS TV',
 };
 
 const PROTOCOL_MODE_LABELS = {
@@ -32,6 +39,10 @@ const PROTOCOL_MODE_LABELS = {
   firetv_adb_5555: 'ADB :5555',
   hybrid: 'Híbrido :8080 + ADB :5555',
   firetv_hybrid: 'Híbrido :8080 + ADB :5555',
+  webos_wss_3001: 'SSAP WSS :3001',
+  webos_ws_3000: 'SSAP WS :3000',
+  webos_ssap_wss: 'SSAP WSS :3001',
+  webos_ssap_ws: 'SSAP WS :3000',
 };
 
 /**
@@ -99,6 +110,18 @@ export function initDiagnosticsFeature({ transport, store, onRcaError, onOpenSet
         bannerCta.hidden = false;
         bannerCta.textContent = 'Encender (WoWLAN)';
         bannerCta.dataset.action = 'wake';
+      } else if (code === 'WEBOS_MOBILE_TV_ON_DISABLED' || code === 'WEBOS_WS_DISCONNECTED') {
+        bannerCta.hidden = false;
+        bannerCta.textContent = 'Reintentar Encendido (WoL)';
+        bannerCta.dataset.action = 'wake';
+      } else if (
+        code === 'WEBOS_PAIRING_REQUIRED' ||
+        code === 'WEBOS_PAIRING_REJECTED' ||
+        code === 'WEBOS_PIN_INVALID'
+      ) {
+        bannerCta.hidden = false;
+        bannerCta.textContent = 'Vincular TV LG';
+        bannerCta.dataset.action = 'setup-pin';
       } else if (code === 'FIRETV_PIN_REQUIRED' || code === 'FIRETV_PIN_INVALID') {
         bannerCta.hidden = false;
         bannerCta.textContent = 'Vincular PIN';

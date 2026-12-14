@@ -14,13 +14,18 @@ use tokio_stream::{Stream, StreamExt};
 use crate::app_state::AppState;
 use crate::features::audio::audio_mode_str;
 use crate::features::discovery::{format_ecp_mode, format_power_mode};
+use crate::shared::domain::audio_plan::AudioState;
 use crate::shared::domain::catalog::{ActiveApp, AppKind};
 use crate::shared::domain::rca::{DiagnosticIncident, RootCauseCode};
-use crate::shared::domain::tv_identity::{DeviceCapabilities, DeviceKind, PowerMode};
+use crate::shared::domain::tv_identity::{
+    DeviceCapabilities, DeviceKind, LgWebOsConfig, PowerMode,
+};
+use crate::shared::ports::WebOsPushEvent;
 
 const ACTIVE_POLL_INTERVAL_MS: u64 = 1200;
 const FAST_POLL_INTERVAL_MS: u64 = 250;
 const IDLE_SLEEP_MS: u64 = 500;
+const WEBOS_IDLE_POINTER_CLOSE_SECS: u64 = 60;
 const SSE_KEEPALIVE_SECS: u64 = 15;
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -82,11 +87,14 @@ async fn sse_events(
     )
 }
 
-/// Spawns the adaptive background StatePoller:
+/// Spawns the adaptive background StatePoller + real-time LG webOS SSAP push forwarder:
 /// - 0 requests/sec when `sse_tx.receiver_count() == 0` (24/7 idle zero-wear).
-/// - Polls only the active device (Roku ECP or Fire TV `:8080/status` + optional ADB `dumpsys`).
+/// - Polls Roku ECP / Fire TV `:8080/status`, and maintains 0-polling SSAP push subscriptions + lightweight
+///   ~12s heartbeat for LG webOS.
 /// - Emits JSON diffs for `state`, `audio`, `timer`, and `devices`.
 pub fn spawn_state_poller(state: Arc<AppState>) {
+    spawn_webos_push_forwarder(state.clone());
+
     tokio::spawn(async move {
         let mut last_state_json: Option<Value> = None;
         let mut last_audio_json: Option<Value> = None;
@@ -95,15 +103,33 @@ pub fn spawn_state_poller(state: Arc<AppState>) {
         let mut ecp_limited_reported = false;
         let mut vega_reported = false;
         let mut tick_count: u64 = 0;
+        let mut idle_since: Option<Instant> = None;
+        let mut pointer_closed_for_idle = false;
 
         loop {
             if state.sse_tx.receiver_count() == 0 {
+                let start = *idle_since.get_or_insert_with(Instant::now);
+                if !pointer_closed_for_idle
+                    && start.elapsed() >= Duration::from_secs(WEBOS_IDLE_POINTER_CLOSE_SECS)
+                {
+                    if let Some(dev) = state.active_device().await {
+                        if dev.kind == DeviceKind::LgWebOs {
+                            if let Some(ip) = dev.ip {
+                                state.webos.close_pointer_if_idle(ip).await;
+                            }
+                        }
+                    }
+                    pointer_closed_for_idle = true;
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(IDLE_SLEEP_MS)) => {}
                     _ = state.user_activity_notify.notified() => {}
                 }
                 continue;
             }
+
+            idle_since = None;
+            pointer_closed_for_idle = false;
 
             tick_count = tick_count.wrapping_add(1);
             poll_once(
@@ -127,6 +153,125 @@ pub fn spawn_state_poller(state: Arc<AppState>) {
             }
         }
     });
+}
+
+fn spawn_webos_push_forwarder(state: Arc<AppState>) {
+    let mut rx = state.webos.subscribe_push_events();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(evt) => handle_webos_push_event(&state, evt).await,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+async fn handle_webos_push_event(state: &AppState, evt: WebOsPushEvent) {
+    let mut emit_state = false;
+    let mut emit_audio = false;
+    let mut emit_devices = false;
+
+    let is_active_ip = {
+        let mut reg = state.registry.write().await;
+        let active_id = reg.active_device_id.clone();
+        let target_ip = match &evt {
+            WebOsPushEvent::Volume { ip, .. }
+            | WebOsPushEvent::ForegroundApp { ip, .. }
+            | WebOsPushEvent::PowerState { ip, .. }
+            | WebOsPushEvent::CurrentChannel { ip, .. }
+            | WebOsPushEvent::Connected { ip, .. }
+            | WebOsPushEvent::Disconnected { ip, .. } => *ip,
+        };
+
+        let mut matched_active = false;
+        for dev in &mut reg.devices {
+            if dev.kind != DeviceKind::LgWebOs || dev.ip != Some(target_ip) {
+                continue;
+            }
+            if active_id.as_deref() == Some(dev.id.as_str()) {
+                matched_active = true;
+            }
+            match &evt {
+                WebOsPushEvent::Volume { snapshot, .. } => {
+                    dev.online = true;
+                    dev.audio = Some(AudioState {
+                        volume: snapshot.volume,
+                        muted: snapshot.muted,
+                        audio_device_name: snapshot.sound_output.clone(),
+                        global_muted: Some(snapshot.muted),
+                    });
+                    dev.last_seen_at = Some(Utc::now().to_rfc3339());
+                    emit_audio = true;
+                }
+                WebOsPushEvent::ForegroundApp { app, .. } => {
+                    dev.online = true;
+                    let is_input = app.app_id.starts_with("com.webos.app.hdmi")
+                        || app.app_id.starts_with("com.webos.app.av")
+                        || app.app_id.eq_ignore_ascii_case("com.webos.app.livetv");
+                    dev.active_app = Some(ActiveApp {
+                        id: Some(app.app_id.clone()),
+                        name: app.app_id.clone(),
+                        kind: Some(if is_input {
+                            AppKind::TvInput
+                        } else {
+                            AppKind::App
+                        }),
+                        app_type: Some(if is_input { "tvin" } else { "appl" }.to_string()),
+                        ui_location: None,
+                    });
+                    dev.last_seen_at = Some(Utc::now().to_rfc3339());
+                    emit_state = true;
+                }
+                WebOsPushEvent::PowerState { power_mode, .. } => {
+                    dev.online = true;
+                    dev.power_mode = power_mode.clone();
+                    dev.last_seen_at = Some(Utc::now().to_rfc3339());
+                    emit_state = true;
+                }
+                WebOsPushEvent::CurrentChannel { .. } => {
+                    dev.online = true;
+                    dev.last_seen_at = Some(Utc::now().to_rfc3339());
+                    emit_state = true;
+                }
+                WebOsPushEvent::Connected { port, use_ssl, .. } => {
+                    dev.online = true;
+                    let cfg = dev.webos_config.get_or_insert_with(LgWebOsConfig::default);
+                    cfg.port = *port;
+                    cfg.use_ssl = *use_ssl;
+                    if matches!(dev.power_mode, PowerMode::Unknown(_)) {
+                        dev.power_mode = PowerMode::PowerOn;
+                    }
+                    dev.last_seen_at = Some(Utc::now().to_rfc3339());
+                    emit_state = true;
+                    emit_devices = true;
+                }
+                WebOsPushEvent::Disconnected { .. } => {
+                    dev.online = false;
+                    emit_state = true;
+                    emit_devices = true;
+                }
+            }
+        }
+        matched_active
+    };
+
+    if state.sse_tx.receiver_count() == 0 {
+        return;
+    }
+    if is_active_ip && emit_audio {
+        let payload = build_audio_payload(state).await;
+        state.emit_sse("audio", payload);
+    }
+    if is_active_ip && emit_state {
+        let payload = build_state_payload(state).await;
+        state.emit_sse("state", payload);
+    }
+    if emit_devices {
+        let payload = build_devices_payload(state).await;
+        state.emit_sse("devices", payload);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -302,6 +447,117 @@ async fn poll_once(
                         }
                     }
                 }
+                DeviceKind::LgWebOs => {
+                    let cfg_opt = dev.webos_config.as_ref().filter(|c| c.has_client_key());
+                    if let Some(cfg) = cfg_opt {
+                        let existing_snap = state.webos.get_telemetry_snapshot(ip).await;
+                        let is_connected = existing_snap.as_ref().is_some_and(|s| s.connected);
+                        if !is_connected {
+                            match state.webos.ensure_subscribed(ip, cfg).await {
+                                Ok(snap) => {
+                                    if let Some(rtt) = snap.last_rtt_ms {
+                                        state.diagnostics.set_last_rtt_ms(rtt);
+                                    }
+                                    let mut reg = state.registry.write().await;
+                                    if let Some(d) = reg.get_mut(&dev.id) {
+                                        d.online = snap.connected;
+                                        if let Some(pm) = snap.power_mode {
+                                            d.power_mode = pm;
+                                        } else if snap.connected
+                                            && matches!(d.power_mode, PowerMode::Unknown(_))
+                                        {
+                                            d.power_mode = PowerMode::PowerOn;
+                                        }
+                                        if let Some(vol) = snap.volume {
+                                            d.audio = Some(AudioState {
+                                                volume: vol.volume,
+                                                muted: vol.muted,
+                                                audio_device_name: vol.sound_output,
+                                                global_muted: Some(vol.muted),
+                                            });
+                                        }
+                                        if let Some(app) = snap.foreground_app {
+                                            let is_input = app.app_id.starts_with("com.webos.app.hdmi")
+                                                || app.app_id.starts_with("com.webos.app.av")
+                                                || app.app_id.eq_ignore_ascii_case("com.webos.app.livetv");
+                                            d.active_app = Some(ActiveApp {
+                                                id: Some(app.app_id.clone()),
+                                                name: app.app_id,
+                                                kind: Some(if is_input {
+                                                    AppKind::TvInput
+                                                } else {
+                                                    AppKind::App
+                                                }),
+                                                app_type: Some(
+                                                    if is_input { "tvin" } else { "appl" }.to_string(),
+                                                ),
+                                                ui_location: None,
+                                            });
+                                        }
+                                        if let Some(rtt) = snap.last_rtt_ms {
+                                            d.last_rtt_ms = Some(rtt);
+                                        }
+                                        let c = d
+                                            .webos_config
+                                            .get_or_insert_with(LgWebOsConfig::default);
+                                        if snap.port != 0 {
+                                            c.port = snap.port;
+                                            c.use_ssl = snap.use_ssl;
+                                        }
+                                        if snap.connected {
+                                            d.last_seen_at = Some(Utc::now().to_rfc3339());
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    let mut reg = state.registry.write().await;
+                                    if let Some(d) = reg.get_mut(&dev.id) {
+                                        d.online = false;
+                                    }
+                                }
+                            }
+                        } else if tick_count.is_multiple_of(10) {
+                            // Lightweight WS heartbeat (~12s) instead of 1.2s triple polling
+                            match state.webos.ping_rtt_ms(ip, cfg).await {
+                                Ok(rtt) => {
+                                    state.diagnostics.set_last_rtt_ms(rtt);
+                                    let mut reg = state.registry.write().await;
+                                    if let Some(d) = reg.get_mut(&dev.id) {
+                                        d.online = true;
+                                        d.last_rtt_ms = Some(rtt);
+                                        d.last_seen_at = Some(Utc::now().to_rfc3339());
+                                    }
+                                }
+                                Err(_) => {
+                                    let mut reg = state.registry.write().await;
+                                    if let Some(d) = reg.get_mut(&dev.id) {
+                                        d.online = false;
+                                    }
+                                }
+                            }
+                        }
+                    } else if tick_count.is_multiple_of(5) {
+                        // Unpaired LG webOS device: light port probe
+                        let started = Instant::now();
+                        let reachable = state.webos.probe_port(ip, 350).await;
+                        let mut reg = state.registry.write().await;
+                        if let Some(d) = reg.get_mut(&dev.id) {
+                            if let Some((port, use_ssl)) = reachable {
+                                let rtt = started.elapsed().as_millis() as u64;
+                                d.online = true;
+                                d.last_rtt_ms = Some(rtt);
+                                d.last_seen_at = Some(Utc::now().to_rfc3339());
+                                let c = d
+                                    .webos_config
+                                    .get_or_insert_with(LgWebOsConfig::default);
+                                c.port = port;
+                                c.use_ssl = use_ssl;
+                            } else {
+                                d.online = false;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -340,11 +596,16 @@ pub async fn build_devices_payload(state: &AppState) -> Value {
 }
 
 pub async fn build_state_payload(state: &AppState) -> Value {
-    let reg = state.registry.read().await;
-    let configured = reg.devices.iter().any(|d| d.configured);
-    let active_device_id = reg.active_device_id.clone();
+    let (configured, active_device_id, active_dev) = {
+        let reg = state.registry.read().await;
+        (
+            reg.devices.iter().any(|d| d.configured),
+            reg.active_device_id.clone(),
+            reg.active().cloned(),
+        )
+    };
 
-    let Some(dev) = reg.active() else {
+    let Some(dev) = active_dev else {
         return json!({
             "active_device_id": active_device_id,
             "device_kind": DeviceKind::RokuEcp,
@@ -362,6 +623,16 @@ pub async fn build_state_payload(state: &AppState) -> Value {
         });
     };
 
+    let webos_snap = if dev.kind == DeviceKind::LgWebOs {
+        if let Some(ip) = dev.ip {
+            state.webos.get_telemetry_snapshot(ip).await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let power_mode = format_power_mode(&dev.power_mode);
     let ecp_mode = match dev.kind {
         DeviceKind::RokuEcp => dev
@@ -370,6 +641,19 @@ pub async fn build_state_payload(state: &AppState) -> Value {
             .map(|d| format_ecp_mode(&d.ecp_setting_mode))
             .unwrap_or_else(|| "unknown".to_string()),
         DeviceKind::FireTv => "firetv_lightning".to_string(),
+        DeviceKind::LgWebOs => {
+            let use_ssl = webos_snap
+                .as_ref()
+                .filter(|s| s.port != 0)
+                .map(|s| s.use_ssl)
+                .or_else(|| dev.webos_config.as_ref().map(|c| c.use_ssl))
+                .unwrap_or(true);
+            if use_ssl {
+                "webos_ssap_wss".to_string()
+            } else {
+                "webos_ssap_ws".to_string()
+            }
+        }
     };
     let tv_name = dev
         .friendly_name
@@ -382,6 +666,7 @@ pub async fn build_state_payload(state: &AppState) -> Value {
         .unwrap_or_else(|| match dev.kind {
             DeviceKind::RokuEcp => "Hisense Roku TV 40H4+".to_string(),
             DeviceKind::FireTv => "Fire TV Stick".to_string(),
+            DeviceKind::LgWebOs => "LG webOS TV".to_string(),
         });
 
     let active_app = dev.active_app.as_ref().map(|app| {
@@ -391,13 +676,22 @@ pub async fn build_state_payload(state: &AppState) -> Value {
                 .id
                 .as_deref()
                 .is_some_and(|id| id.contains("tv.launcher")),
-        };
-        let is_dtv = dev.kind == DeviceKind::RokuEcp
-            && app
+            DeviceKind::LgWebOs => app
                 .id
                 .as_deref()
-                .map(|id| id.eq_ignore_ascii_case("tvinput.dtv"))
-                .unwrap_or(false);
+                .is_some_and(|id| id.eq_ignore_ascii_case("com.webos.app.home")),
+        };
+        let is_dtv = match dev.kind {
+            DeviceKind::RokuEcp => app
+                .id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case("tvinput.dtv")),
+            DeviceKind::LgWebOs => app
+                .id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case("com.webos.app.livetv")),
+            DeviceKind::FireTv => false,
+        };
         json!({
             "id": app.id,
             "name": app.name,
@@ -405,6 +699,18 @@ pub async fn build_state_payload(state: &AppState) -> Value {
             "is_dtv": is_dtv
         })
     });
+
+    let active_channel = webos_snap
+        .as_ref()
+        .and_then(|s| s.current_channel.as_ref())
+        .map(|ch| {
+            json!({
+                "number": ch.channel_number,
+                "name": ch.channel_name,
+                "id": ch.channel_id
+            })
+        })
+        .unwrap_or(Value::Null);
 
     let tv_location = dev.room.clone().or_else(|| {
         dev.device_info
@@ -424,7 +730,7 @@ pub async fn build_state_payload(state: &AppState) -> Value {
         "tv_location": tv_location,
         "configured": configured,
         "active_app": active_app,
-        "active_channel": Value::Null,
+        "active_channel": active_channel,
         "rtt_ms": dev.last_rtt_ms.or_else(|| state.diagnostics.last_rtt_ms())
     })
 }

@@ -1,4 +1,4 @@
-import { haptic, showToast } from '../../shared/store.js';
+import { haptic, showToast, formatActiveChannel } from '../../shared/store.js';
 import { openModal } from '../../shared/dialog.js';
 
 /**
@@ -45,10 +45,20 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
     if (!supportsAtsc && atscCard) atscCard.hidden = true;
   };
 
+  const isLiveTvInputId = (id) => id === 'tvinput.dtv' || id === 'com.webos.app.livetv';
+
+  const resolveActiveDtvId = () => {
+    const activeId = store.getState().tv.active_app?.id;
+    if (isLiveTvInputId(activeId)) return activeId;
+    const dtvInput = (store.getState().catalog.inputs || []).find((inp) => isLiveTvInputId(inp.id));
+    if (dtvInput) return dtvInput.id;
+    return store.getState().tv.device_kind === 'lg_webos' ? 'com.webos.app.livetv' : 'tvinput.dtv';
+  };
+
   const isDtvActive = () => {
     if (getCapabilities().supports_atsc_channels === false) return false;
     const active = store.getState().tv.active_app;
-    return Boolean(active?.is_dtv || active?.id === 'tvinput.dtv');
+    return Boolean(active?.is_dtv || isLiveTvInputId(active?.id));
   };
 
   const renderInputs = () => {
@@ -86,7 +96,7 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
         showToast(`Cambiando a ${input.name}…`);
         try {
           await transport.launchApp(input.id);
-          if (input.id === 'tvinput.dtv') {
+          if (isLiveTvInputId(input.id)) {
             loadChannels();
           }
         } catch (err) {
@@ -110,9 +120,9 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
     atscCard.hidden = !activeDtv || channels.length === 0;
     if (atscCard.hidden) return;
 
-    const activeCh = store.getState().tv.active_channel;
+    const activeChLabel = formatActiveChannel(store.getState().tv.active_channel);
     if (atscActiveBadge) {
-      atscActiveBadge.textContent = activeCh ? `Canal ${activeCh}` : `${channels.length} canales`;
+      atscActiveBadge.textContent = activeChLabel ? `Canal ${activeChLabel}` : `${channels.length} canales`;
     }
 
     atscStrip.replaceChildren();
@@ -134,7 +144,8 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
         haptic(10);
         showToast(`Sintonizando ${ch.number} ${ch.name || ''}…`);
         try {
-          await transport.launchApp('tvinput.dtv', { ch: String(ch.number) });
+          const activeDtvId = resolveActiveDtvId();
+          await transport.launchApp(activeDtvId, { ch: String(ch.number) });
         } catch (err) {
           onRcaError(err);
         }
@@ -468,7 +479,11 @@ export function initAppsChannelsFeature({ transport, store, onRcaError, switchTa
         if (cur.inputs.length > 0 || cur.apps.length > 0) {
           store.patchCatalog({ loaded: true });
         }
-        if (err?.code === 'ECP_PERMISSION_LIMITED') {
+        if (
+          err?.code === 'ECP_PERMISSION_LIMITED' ||
+          err?.code === 'WEBOS_PAIRING_REQUIRED' ||
+          err?.code === 'WEBOS_PAIRING_REJECTED'
+        ) {
           onRcaError(err);
         }
       }

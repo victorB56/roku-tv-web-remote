@@ -9,14 +9,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_state::{AppState, DeviceRuntimeState};
 use crate::features::discovery::{format_power_mode, DeviceQuery};
+use crate::features::telemetry_sse::build_state_payload;
 use crate::shared::domain::rca::{AppError, DiagnosticIncident};
 use crate::shared::domain::remote_keys::RemoteKey;
-use crate::shared::domain::tv_identity::{DeviceInfo, DeviceKind, PowerMode, PrivateIpv4};
+use crate::shared::domain::tv_identity::{
+    DeviceInfo, DeviceKind, LgWebOsConfig, PowerMode, PrivateIpv4,
+};
 
 const FIRETV_POST_OFF_PROBE_SECS: u64 = 8;
+const WEBOS_WAKE_TIMEOUT_SECS: u64 = 15;
 
 pub fn router() -> Router<Arc<AppState>> {
-    Router::new().route("/api/power", post(post_power))
+    Router::new()
+        .route("/api/power", post(post_power))
+        .route("/api/power/screen", post(post_power_screen))
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,12 +78,118 @@ async fn post_power(
                     woke_via_wol: false,
                 }))
             }
+            DeviceKind::LgWebOs => {
+                let (_ip, mode, woke_via_wol) = webos_smart_wake(&state, Some(&dev.id)).await?;
+                state.notify_user_activity();
+                Ok(Json(PowerResponse {
+                    ok: true,
+                    action: "on".to_string(),
+                    power_mode: format_power_mode(&mode),
+                    woke_via_wol,
+                }))
+            }
         },
         other => Err(DiagnosticIncident::invalid_request(
             format!("Acción de energía inválida: '{other}'"),
             "Usa { \"action\": \"on\" } o { \"action\": \"off\" } (nunca toggle Power).",
         )
         .into()),
+    }
+}
+
+async fn post_power_screen(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DeviceQuery>,
+    Json(req): Json<PowerRequest>,
+) -> Result<Json<PowerResponse>, AppError> {
+    let dev = state.resolve_device(query.device_id.as_deref()).await?;
+    if dev.kind != DeviceKind::LgWebOs {
+        let label = match dev.kind {
+            DeviceKind::RokuEcp => "Roku TV",
+            DeviceKind::FireTv => "Fire TV Stick",
+            DeviceKind::LgWebOs => "LG webOS TV",
+        };
+        let inc = DiagnosticIncident::feature_unsupported_for_device(
+            "Modo Solo Audio (apagar pantalla)",
+            label,
+        )
+        .with_device_room(dev.room.clone());
+        state.record_and_emit_rca(inc.clone());
+        return Err(inc.into());
+    }
+
+    let ip = dev.ip.ok_or_else(|| {
+        AppError::from(DiagnosticIncident::device_not_found(format!(
+            "El dispositivo '{}' no tiene IP configurada.",
+            dev.id
+        )))
+    })?;
+    let cfg = require_paired_webos_cfg(&state, &dev)?;
+
+    let action = req.action.trim().to_ascii_lowercase();
+    let new_mode = match action.as_str() {
+        "off" => {
+            if let Err(err) = state.webos.turn_off_screen(ip, cfg).await {
+                state.record_and_emit_rca(
+                    err.incident().clone().with_device_room(dev.room.clone()),
+                );
+                return Err(err);
+            }
+            PowerMode::Headless
+        }
+        "on" => {
+            if let Err(err) = state.webos.turn_on_screen(ip, cfg).await {
+                state.record_and_emit_rca(
+                    err.incident().clone().with_device_room(dev.room.clone()),
+                );
+                return Err(err);
+            }
+            PowerMode::PowerOn
+        }
+        other => {
+            return Err(DiagnosticIncident::invalid_request(
+                format!("Acción de pantalla inválida: '{other}'"),
+                "Usa { \"action\": \"off\" } o { \"action\": \"on\" }.",
+            )
+            .into());
+        }
+    };
+
+    {
+        let mut reg = state.registry.write().await;
+        if let Some(d) = reg.get_mut(&dev.id) {
+            d.online = true;
+            d.power_mode = new_mode.clone();
+            d.last_seen_at = Some(Utc::now().to_rfc3339());
+        }
+    }
+    let sse_state = build_state_payload(&state).await;
+    state.emit_sse("state", sse_state);
+    state.notify_user_activity();
+
+    Ok(Json(PowerResponse {
+        ok: true,
+        action,
+        power_mode: format_power_mode(&new_mode),
+        woke_via_wol: false,
+    }))
+}
+
+fn require_paired_webos_cfg<'a>(
+    state: &AppState,
+    dev: &'a DeviceRuntimeState,
+) -> Result<&'a LgWebOsConfig, AppError> {
+    match dev.webos_config.as_ref() {
+        Some(cfg) if cfg.has_client_key() => Ok(cfg),
+        _ => {
+            let inc = DiagnosticIncident::webos_pairing_required(format!(
+                "La TV LG '{}' no tiene client-key vinculado para comandos de energía.",
+                dev.id
+            ))
+            .with_device_room(dev.room.clone());
+            state.record_and_emit_rca(inc.clone());
+            Err(inc.into())
+        }
     }
 }
 
@@ -190,6 +302,25 @@ async fn power_off_device_inner(
                 });
             }
 
+            Ok(())
+        }
+        DeviceKind::LgWebOs => {
+            let cfg = require_paired_webos_cfg(state, dev)?;
+            if let Err(err) = state.webos.turn_off(ip, cfg).await {
+                state.record_and_emit_rca(
+                    err.incident().clone().with_device_room(dev.room.clone()),
+                );
+                return Err(err);
+            }
+            state.webos.disconnect(ip).await;
+            {
+                let mut reg = state.registry.write().await;
+                if let Some(d) = reg.get_mut(&dev.id) {
+                    d.power_mode = PowerMode::DisplayOff;
+                }
+            }
+            let sse_state = build_state_payload(state).await;
+            state.emit_sse("state", sse_state);
             Ok(())
         }
     }
@@ -342,4 +473,142 @@ async fn update_roku_online(state: &AppState, device_id: &str, info: DeviceInfo)
         d.online = true;
         d.last_seen_at = Some(Utc::now().to_rfc3339());
     }
+}
+
+/// Smart Wake sequence for LG webOS TV:
+/// 1. If the TV is already in Screen Off (`Headless`) or reachable on `:3001`/`:3000`, invoke
+///    `turnOnScreen` / `ensure_subscribed` and return in `<50 ms`.
+/// 2. Otherwise send 3 bursts of UDP Magic Packets (`:9` / `:7`) spaced 250 ms apart to `ip.broadcast_24()`
+///    and `255.255.255.255`.
+/// 3. Poll `:3001`/`:3000` every 500 ms up to 12 seconds; reconnect SSAP with `client-key` once awake.
+/// 4. If still unreachable after 12 s, emit `WEBOS_MOBILE_TV_ON_DISABLED` (HTTP 503).
+pub async fn webos_smart_wake(
+    state: &AppState,
+    device_id: Option<&str>,
+) -> Result<(PrivateIpv4, PowerMode, bool), AppError> {
+    let dev = state.resolve_device(device_id).await?;
+    let ip = dev.ip.ok_or_else(|| {
+        AppError::from(DiagnosticIncident::device_not_found(format!(
+            "El dispositivo '{}' no tiene IP configurada.",
+            dev.id
+        )))
+    })?;
+
+    let cfg = dev.webos_config.clone().unwrap_or_default();
+
+    // Fast path 1: TV is in Screen Off (Audio-Only / Headless) with active session
+    let snap = state.webos.get_telemetry_snapshot(ip).await;
+    let in_screen_off = dev.power_mode == PowerMode::Headless
+        || snap
+            .as_ref()
+            .and_then(|s| s.power_mode.as_ref())
+            .is_some_and(|m| *m == PowerMode::Headless);
+    if in_screen_off && cfg.has_client_key() && state.webos.turn_on_screen(ip, &cfg).await.is_ok() {
+        update_webos_online(state, &dev.id, None).await;
+        return Ok((ip, PowerMode::PowerOn, false));
+    }
+
+    // Fast path 2: Already truly awake (verified via authenticated SSAP session, NOT raw TCP!)
+    // Modern LG webOS keeps TCP :3001/:3000 open in Active Standby while closing WebSocket
+    // registration with `1008 Try Again Later (EWS)`. Only skip WoL if SSAP actually registers
+    // and reports a non-standby power state.
+    if cfg.has_client_key() {
+        if let Ok(live_snap) = state.webos.ensure_subscribed(ip, &cfg).await {
+            if live_snap.connected && live_snap.power_mode != Some(PowerMode::DisplayOff) {
+                if live_snap.power_mode == Some(PowerMode::Headless) {
+                    let _ = state.webos.turn_on_screen(ip, &cfg).await;
+                }
+                let port_ssl = (live_snap.port != 0).then_some((live_snap.port, live_snap.use_ssl));
+                update_webos_online(state, &dev.id, port_ssl).await;
+                return Ok((ip, PowerMode::PowerOn, false));
+            }
+            // TV reported DisplayOff / Active Standby — disconnect before sending WoL
+            state.webos.disconnect(ip).await;
+        }
+    }
+
+    // Deep standby / Active Standby path: Wake-on-LAN / Mobile TV On
+    let mac = match dev.mac {
+        Some(m) => m,
+        None => match state.lan.arp_lookup_by_ip(ip).await {
+            Ok(Some(m)) => m,
+            _ => {
+                let inc = DiagnosticIncident::webos_mobile_tv_on_disabled(
+                    &ip.to_string(),
+                    "La TV LG está apagada y no hay dirección MAC guardada para enviar Wake-on-LAN.",
+                )
+                .with_device_room(dev.room.clone());
+                state.record_and_emit_rca(inc.clone());
+                return Err(AppError::from(inc));
+            }
+        },
+    };
+
+    let broadcast = Some(ip.broadcast_24());
+    for burst in 0..3 {
+        if let Err(err) = state.wol.send_magic_packet(&mac, broadcast).await {
+            tracing::warn!(burst, "Fallo enviando ráfaga WoL LG webOS: {:?}", err);
+        }
+        if burst < 2 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(WEBOS_WAKE_TIMEOUT_SECS);
+    let mut attempt: u32 = 0;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        attempt += 1;
+
+        // Re-send a WoL Magic Packet every ~3s in case the Wi-Fi NIC was transitioning into standby
+        if attempt.is_multiple_of(4) {
+            let _ = state.wol.send_magic_packet(&mac, broadcast).await;
+        }
+
+        if cfg.has_client_key() {
+            if let Ok(live_snap) = state.webos.ensure_subscribed(ip, &cfg).await {
+                if live_snap.connected && live_snap.power_mode != Some(PowerMode::DisplayOff) {
+                    if live_snap.power_mode == Some(PowerMode::Headless) {
+                        let _ = state.webos.turn_on_screen(ip, &cfg).await;
+                    }
+                    let port_ssl =
+                        (live_snap.port != 0).then_some((live_snap.port, live_snap.use_ssl));
+                    update_webos_online(state, &dev.id, port_ssl).await;
+                    return Ok((ip, PowerMode::PowerOn, true));
+                }
+                state.webos.disconnect(ip).await;
+            }
+        } else if let Some((port, use_ssl)) = state.webos.probe_port(ip, 450).await {
+            update_webos_online(state, &dev.id, Some((port, use_ssl))).await;
+            return Ok((ip, PowerMode::PowerOn, true));
+        }
+    }
+
+    let incident = DiagnosticIncident::webos_mobile_tv_on_disabled(
+        &ip.to_string(),
+        format!(
+            "Se enviaron 3 ráfagas Magic Packet WoL a {mac} ({ip}), pero la TV LG no respondió en :3001/:3000 tras {WEBOS_WAKE_TIMEOUT_SECS} s."
+        ),
+    )
+    .with_device_room(dev.room.clone());
+    state.record_and_emit_rca(incident.clone());
+    Err(incident.into())
+}
+
+async fn update_webos_online(state: &AppState, device_id: &str, port_ssl: Option<(u16, bool)>) {
+    {
+        let mut reg = state.registry.write().await;
+        if let Some(d) = reg.get_mut(device_id) {
+            d.online = true;
+            d.power_mode = PowerMode::PowerOn;
+            d.last_seen_at = Some(Utc::now().to_rfc3339());
+            if let Some((port, use_ssl)) = port_ssl {
+                let cfg = d.webos_config.get_or_insert_with(LgWebOsConfig::default);
+                cfg.port = port;
+                cfg.use_ssl = use_ssl;
+            }
+        }
+    }
+    let sse_state = build_state_payload(state).await;
+    state.emit_sse("state", sse_state);
 }

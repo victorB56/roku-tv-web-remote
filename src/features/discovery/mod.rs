@@ -19,7 +19,7 @@ use crate::features::telemetry_sse::{
 use crate::shared::domain::rca::{AppError, DiagnosticIncident};
 use crate::shared::domain::tv_identity::{
     slugify_device_id, DeviceInfo, DeviceKind, DiscoveryMethod, EcpSettingMode, FireTvConfig,
-    FireTvProtocolMode, MacAddress, PowerMode, PrivateIpv4,
+    FireTvProtocolMode, LgWebOsConfig, LgWebOsPairingType, MacAddress, PowerMode, PrivateIpv4,
 };
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -35,6 +35,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/devices/firetv/pin/display", post(post_firetv_pin_display))
         .route("/api/devices/firetv/pin/verify", post(post_firetv_pin_verify))
         .route("/api/devices/firetv/adb/connect", post(post_firetv_adb_connect))
+        .route("/api/devices/webos/pair/start", post(post_webos_pair_start))
+        .route("/api/devices/webos/pair/pin", post(post_webos_pair_pin))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -138,6 +140,52 @@ pub struct FireTvAdbConnectResponse {
     pub model: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct WebOsPairStartRequest {
+    pub ip: String,
+    #[serde(default)]
+    pub pairing_type: LgWebOsPairingType,
+    #[serde(default)]
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WebOsPairStartResponse {
+    pub ok: bool,
+    pub ip: String,
+    pub paired: bool,
+    pub awaiting_pin: bool,
+    pub client_key: Option<String>,
+    pub mac: Option<String>,
+    pub friendly_name: Option<String>,
+    pub model_name: Option<String>,
+    pub sw_version: Option<String>,
+    pub port: u16,
+    pub use_ssl: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WebOsPairPinRequest {
+    pub ip: String,
+    pub pin: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WebOsPairPinResponse {
+    pub ok: bool,
+    pub ip: String,
+    pub paired: bool,
+    pub client_key: Option<String>,
+    pub mac: Option<String>,
+    pub friendly_name: Option<String>,
+    pub model_name: Option<String>,
+    pub sw_version: Option<String>,
+    pub port: u16,
+    pub use_ssl: bool,
+}
+
 pub fn render_qr_svg(content: &str) -> String {
     match QrCode::new(content.as_bytes()) {
         Ok(code) => code
@@ -172,6 +220,7 @@ async fn get_lan_info(State(state): State<Arc<AppState>>) -> Json<LanInfoRespons
                 .unwrap_or_else(|| match d.kind {
                     DeviceKind::RokuEcp => "Hisense Roku TV 40H4+".to_string(),
                     DeviceKind::FireTv => "Fire TV Stick".to_string(),
+                    DeviceKind::LgWebOs => "LG webOS TV".to_string(),
                 })
         })
         .or_else(|| Some("Hisense Roku TV 40H4+".to_string()));
@@ -257,16 +306,22 @@ async fn delete_device(
         }
     }
 
-    let (active_device_id, devices) = {
+    let (removed, active_device_id, devices) = {
         let mut reg = state.registry.write().await;
-        if reg.remove(&id).is_none() {
+        let Some(removed) = reg.remove(&id) else {
             return Err(DiagnosticIncident::device_not_found(format!(
                 "No existe ningún dispositivo registrado con id '{id}'."
             ))
             .into());
-        }
-        (reg.active_device_id.clone(), reg.summaries())
+        };
+        (removed, reg.active_device_id.clone(), reg.summaries())
     };
+
+    if removed.kind == DeviceKind::LgWebOs {
+        if let Some(ip) = removed.ip {
+            state.webos.disconnect(ip).await;
+        }
+    }
 
     state.persist_registry().await?;
 
@@ -455,6 +510,222 @@ async fn post_firetv_adb_connect(
     }))
 }
 
+async fn resolve_webos_mac(
+    state: &AppState,
+    ip: PrivateIpv4,
+    mac_from_tv: Option<&str>,
+) -> Option<MacAddress> {
+    if let Some(raw) = mac_from_tv {
+        if let Ok(parsed) = MacAddress::parse(raw) {
+            return Some(parsed);
+        }
+    }
+    state.lan.arp_lookup_by_ip(ip).await.ok().flatten()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_webos_pairing_if_registered(
+    state: &AppState,
+    ip: PrivateIpv4,
+    device_id: Option<&str>,
+    pairing_type: LgWebOsPairingType,
+    client_key: Option<&str>,
+    mac: Option<MacAddress>,
+    friendly_name: Option<&str>,
+    model_name: Option<&str>,
+    sw_version: Option<&str>,
+    port: u16,
+    use_ssl: bool,
+) {
+    let Some(key) = client_key.map(str::trim).filter(|k| !k.is_empty()) else {
+        return;
+    };
+
+    let updated_existing = {
+        let mut reg = state.registry.write().await;
+        let target = if let Some(dev_id) = device_id {
+            reg.get_mut(dev_id).filter(|d| d.kind == DeviceKind::LgWebOs)
+        } else {
+            reg.devices
+                .iter_mut()
+                .find(|d| d.kind == DeviceKind::LgWebOs && d.ip == Some(ip))
+        };
+        if let Some(dev) = target {
+            let cfg = dev.webos_config.get_or_insert_with(LgWebOsConfig::default);
+            cfg.client_key = Some(key.to_string());
+            cfg.port = port;
+            cfg.use_ssl = use_ssl;
+            cfg.pairing_type = pairing_type;
+            if let Some(sw) = sw_version {
+                cfg.sw_version = Some(sw.to_string());
+            }
+            if let Some(m) = mac {
+                dev.mac = Some(m);
+            }
+            if dev.friendly_name.is_none() {
+                if let Some(f) = friendly_name {
+                    dev.friendly_name = Some(f.to_string());
+                }
+            }
+            if let Some(m) = model_name {
+                dev.model_name = Some(m.to_string());
+            }
+            dev.online = true;
+            dev.power_mode = PowerMode::PowerOn;
+            dev.last_seen_at = Some(Utc::now().to_rfc3339());
+            dev.updated_at = Utc::now().to_rfc3339();
+            true
+        } else {
+            false
+        }
+    };
+
+    if updated_existing {
+        let _ = state.persist_registry().await;
+        let (active_id, summaries) = {
+            let reg = state.registry.read().await;
+            (reg.active_device_id.clone(), reg.summaries())
+        };
+        state.emit_sse(
+            "devices",
+            json!({
+                "active_device_id": active_id,
+                "devices": summaries,
+            }),
+        );
+        let sse_state = build_state_payload(state).await;
+        state.emit_sse("state", sse_state);
+    }
+}
+
+async fn post_webos_pair_start(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<WebOsPairStartRequest>,
+) -> Result<Json<WebOsPairStartResponse>, AppError> {
+    let ip = PrivateIpv4::parse(req.ip.trim())?;
+
+    let existing_key = if req.pairing_type == LgWebOsPairingType::Prompt {
+        let reg = state.registry.read().await;
+        let matched = if let Some(ref dev_id) = req.device_id {
+            reg.get(dev_id).filter(|d| d.kind == DeviceKind::LgWebOs)
+        } else {
+            reg.devices
+                .iter()
+                .find(|d| d.kind == DeviceKind::LgWebOs && d.ip == Some(ip))
+        };
+        matched
+            .and_then(|d| d.webos_config.as_ref())
+            .and_then(|c| c.client_key.clone())
+            .filter(|k| !k.trim().is_empty())
+    } else {
+        None
+    };
+
+    let res = match state
+        .webos
+        .start_pairing(ip, req.pairing_type, existing_key.as_deref())
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            state.record_and_emit_rca(err.incident().clone());
+            return Err(err);
+        }
+    };
+
+    let resolved_mac = if res.paired {
+        resolve_webos_mac(&state, ip, res.mac_from_tv.as_deref()).await
+    } else {
+        None
+    };
+
+    if res.paired {
+        persist_webos_pairing_if_registered(
+            &state,
+            ip,
+            req.device_id.as_deref(),
+            req.pairing_type,
+            res.client_key.as_deref(),
+            resolved_mac,
+            res.friendly_name.as_deref(),
+            res.model_name.as_deref(),
+            res.sw_version.as_deref(),
+            res.port,
+            res.use_ssl,
+        )
+        .await;
+    }
+
+    Ok(Json(WebOsPairStartResponse {
+        ok: true,
+        ip: ip.to_string(),
+        paired: res.paired,
+        awaiting_pin: res.awaiting_pin,
+        client_key: res.client_key,
+        mac: resolved_mac.map(|m| m.to_string()),
+        friendly_name: res.friendly_name,
+        model_name: res.model_name,
+        sw_version: res.sw_version,
+        port: res.port,
+        use_ssl: res.use_ssl,
+    }))
+}
+
+async fn post_webos_pair_pin(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<WebOsPairPinRequest>,
+) -> Result<Json<WebOsPairPinResponse>, AppError> {
+    let ip = PrivateIpv4::parse(req.ip.trim())?;
+    let pin = req.pin.trim();
+    if pin.len() != 8 || !pin.chars().all(|c| c.is_ascii_digit()) {
+        let inc = DiagnosticIncident::webos_pin_invalid(format!(
+            "Formato de PIN inválido: '{pin}' (se esperan exactamente 8 dígitos numéricos)."
+        ));
+        state.record_and_emit_rca(inc.clone());
+        return Err(inc.into());
+    }
+
+    let res = match state.webos.verify_pin(ip, pin).await {
+        Ok(r) => r,
+        Err(err) => {
+            state.record_and_emit_rca(err.incident().clone());
+            return Err(err);
+        }
+    };
+
+    let resolved_mac = resolve_webos_mac(&state, ip, res.mac_from_tv.as_deref()).await;
+
+    if res.paired {
+        persist_webos_pairing_if_registered(
+            &state,
+            ip,
+            req.device_id.as_deref(),
+            LgWebOsPairingType::Pin,
+            res.client_key.as_deref(),
+            resolved_mac,
+            res.friendly_name.as_deref(),
+            res.model_name.as_deref(),
+            res.sw_version.as_deref(),
+            res.port,
+            res.use_ssl,
+        )
+        .await;
+    }
+
+    Ok(Json(WebOsPairPinResponse {
+        ok: true,
+        ip: ip.to_string(),
+        paired: res.paired,
+        client_key: res.client_key,
+        mac: resolved_mac.map(|m| m.to_string()),
+        friendly_name: res.friendly_name,
+        model_name: res.model_name,
+        sw_version: res.sw_version,
+        port: res.port,
+        use_ssl: res.use_ssl,
+    }))
+}
+
 async fn post_discover(
     State(state): State<Arc<AppState>>,
     Query(query): Query<DeviceQuery>,
@@ -465,8 +736,10 @@ async fn post_discover(
     };
 
     if let Some(dev) = target_dev.as_ref() {
-        if dev.kind == DeviceKind::FireTv {
-            return discover_fire_tv(&state, dev).await;
+        match dev.kind {
+            DeviceKind::FireTv => return discover_fire_tv(&state, dev).await,
+            DeviceKind::LgWebOs => return discover_webos(&state, dev).await,
+            DeviceKind::RokuEcp => {}
         }
     }
 
@@ -811,6 +1084,284 @@ async fn finalize_firetv_discovery(
     }
 }
 
+async fn discover_webos(
+    state: &AppState,
+    dev: &DeviceRuntimeState,
+) -> Result<Json<DiscoverResponse>, AppError> {
+    let prev_ip = dev.ip;
+
+    // Level 1: Cached IP probe on :3001 / :3000
+    if let Some(ip) = prev_ip {
+        let started = Instant::now();
+        if let Some((port, use_ssl)) = state.webos.probe_port(ip, 500).await {
+            let rtt = started.elapsed().as_millis() as u64;
+            let mac = dev.mac.map(|m| m.to_string());
+            let mac = if mac.is_some() {
+                mac
+            } else {
+                state
+                    .lan
+                    .arp_lookup_by_ip(ip)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|m| m.to_string())
+            };
+            return Ok(Json(
+                finalize_webos_discovery(
+                    state,
+                    &dev.id,
+                    ip,
+                    port,
+                    use_ssl,
+                    dev.friendly_name.clone(),
+                    dev.model_name.clone(),
+                    dev.serial.clone(),
+                    mac,
+                    DiscoveryMethod::CachedIp,
+                    rtt,
+                    prev_ip,
+                )
+                .await,
+            ));
+        }
+    }
+
+    let local_lan = state.lan.detect_local_lan_ip().await;
+
+    // Level 2: SSDP urn:lge-com:service:webos-second-screen:1 / DIAL / UPnP
+    if let Ok(descs) = state.lan.ssdp_discover_webos(local_lan, 1500).await {
+        let matched = descs
+            .iter()
+            .find(|d| {
+                d.is_lg_webos()
+                    && dev
+                        .serial
+                        .as_deref()
+                        .is_none_or(|s| d.udn.as_deref() == Some(s))
+            })
+            .or_else(|| descs.iter().find(|d| d.is_lg_webos()));
+        if let Some(desc) = matched {
+            let started = Instant::now();
+            let (port, use_ssl) = state
+                .webos
+                .probe_port(desc.ip, 500)
+                .await
+                .unwrap_or((3001, true));
+            let rtt = started.elapsed().as_millis() as u64;
+            let mac = desc
+                .wakeup_mac
+                .clone()
+                .or_else(|| dev.mac.map(|m| m.to_string()));
+            let mac = if mac.is_some() {
+                mac
+            } else {
+                state
+                    .lan
+                    .arp_lookup_by_ip(desc.ip)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|m| m.to_string())
+            };
+            return Ok(Json(
+                finalize_webos_discovery(
+                    state,
+                    &dev.id,
+                    desc.ip,
+                    port,
+                    use_ssl,
+                    desc.friendly_name
+                        .clone()
+                        .or_else(|| dev.friendly_name.clone()),
+                    desc.model_number
+                        .clone()
+                        .or_else(|| desc.model_name.clone())
+                        .or_else(|| dev.model_name.clone()),
+                    desc.udn.clone().or_else(|| dev.serial.clone()),
+                    mac,
+                    DiscoveryMethod::SsdpMulticast,
+                    rtt,
+                    prev_ip,
+                )
+                .await,
+            ));
+        }
+    }
+
+    // Level 3: ARP table lookup by known MAC
+    if let Some(mac) = dev.mac {
+        if let Ok(Some(arp_ip)) = state.lan.arp_lookup_by_mac(&mac).await {
+            let started = Instant::now();
+            if let Some((port, use_ssl)) = state.webos.probe_port(arp_ip, 500).await {
+                let rtt = started.elapsed().as_millis() as u64;
+                return Ok(Json(
+                    finalize_webos_discovery(
+                        state,
+                        &dev.id,
+                        arp_ip,
+                        port,
+                        use_ssl,
+                        dev.friendly_name.clone(),
+                        dev.model_name.clone(),
+                        dev.serial.clone(),
+                        Some(mac.to_string()),
+                        DiscoveryMethod::ArpTable,
+                        rtt,
+                        prev_ip,
+                    )
+                    .await,
+                ));
+            }
+        }
+    }
+
+    // Level 4: /24 subnet scan on :3001 / :3000
+    let scan_base = local_lan
+        .and_then(|ip| PrivateIpv4::new(ip).ok())
+        .or(prev_ip);
+    if let Some(base_ip) = scan_base {
+        if let Ok(hits) = state
+            .lan
+            .scan_subnet_ports(base_ip, &[3001, 3000], 350)
+            .await
+        {
+            if let Some(&(ip, port)) = hits
+                .iter()
+                .find(|(_, p)| *p == 3001)
+                .or_else(|| hits.first())
+            {
+                let use_ssl = port == 3001;
+                let mac = dev.mac.map(|m| m.to_string());
+                let mac = if mac.is_some() {
+                    mac
+                } else {
+                    state
+                        .lan
+                        .arp_lookup_by_ip(ip)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|m| m.to_string())
+                };
+                return Ok(Json(
+                    finalize_webos_discovery(
+                        state,
+                        &dev.id,
+                        ip,
+                        port,
+                        use_ssl,
+                        dev.friendly_name.clone(),
+                        dev.model_name.clone(),
+                        dev.serial.clone(),
+                        mac,
+                        DiscoveryMethod::SubnetScan,
+                        20,
+                        prev_ip,
+                    )
+                    .await,
+                ));
+            }
+        }
+    }
+
+    let ip_label = prev_ip
+        .map(|i| i.to_string())
+        .unwrap_or_else(|| dev.id.clone());
+    let incident = if dev.mac.is_some() {
+        DiagnosticIncident::webos_mobile_tv_on_disabled(
+            &ip_label,
+            "No se pudo localizar la TV LG webOS en :3001/:3000 (caché, SSDP, ARP, escaneo /24).",
+        )
+    } else {
+        DiagnosticIncident::device_not_found(
+            "No se pudo localizar la TV LG webOS en la LAN (:3001 / :3000).",
+        )
+    }
+    .with_device_room(dev.room.clone());
+    state.record_and_emit_rca(incident.clone());
+    Err(incident.into())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_webos_discovery(
+    state: &AppState,
+    device_id: &str,
+    ip: PrivateIpv4,
+    port: u16,
+    use_ssl: bool,
+    friendly_name: Option<String>,
+    model_name: Option<String>,
+    serial: Option<String>,
+    mac: Option<String>,
+    method: DiscoveryMethod,
+    rtt_ms: u64,
+    prev_ip: Option<PrivateIpv4>,
+) -> DiscoverResponse {
+    state.diagnostics.set_last_rtt_ms(rtt_ms);
+    if let Some(old_ip) = prev_ip {
+        if old_ip != ip {
+            state.record_and_emit_rca(DiagnosticIncident::dhcp_ip_drift_healed(
+                &old_ip.to_string(),
+                &ip.to_string(),
+                serial.as_deref().unwrap_or(device_id),
+            ));
+        }
+    }
+
+    {
+        let mut reg = state.registry.write().await;
+        if let Some(dev) = reg.get_mut(device_id) {
+            dev.ip = Some(ip);
+            if let Some(ref m) = mac {
+                if let Ok(parsed) = MacAddress::parse(m) {
+                    dev.mac = Some(parsed);
+                }
+            }
+            if serial.is_some() {
+                dev.serial = serial.clone();
+            }
+            if friendly_name.is_some() {
+                dev.friendly_name = friendly_name.clone();
+            }
+            if model_name.is_some() {
+                dev.model_name = model_name.clone();
+            }
+            let cfg = dev.webos_config.get_or_insert_with(LgWebOsConfig::default);
+            cfg.port = port;
+            cfg.use_ssl = use_ssl;
+            dev.discovery_method = method;
+            dev.online = true;
+            dev.power_mode = PowerMode::PowerOn;
+            dev.last_rtt_ms = Some(rtt_ms);
+            dev.last_seen_at = Some(Utc::now().to_rfc3339());
+            dev.updated_at = Utc::now().to_rfc3339();
+        }
+    }
+
+    let _ = state.persist_registry().await;
+    state.notify_user_activity();
+
+    DiscoverResponse {
+        found: true,
+        ip: Some(ip.to_string()),
+        method,
+        rtt_ms: Some(rtt_ms),
+        device: Some(DiscoverDeviceDto {
+            name: friendly_name.unwrap_or_else(|| "LG webOS TV".to_string()),
+            model: model_name.unwrap_or_else(|| "LG webOS".to_string()),
+            serial: serial.unwrap_or_default(),
+            mac,
+            power_mode: "PowerOn".to_string(),
+            ecp_mode: if use_ssl {
+                "webos_ssap_wss".to_string()
+            } else {
+                "webos_ssap_ws".to_string()
+            },
+        }),
+    }
+}
+
 async fn pick_matching_device(
     state: &AppState,
     candidates: &[PrivateIpv4],
@@ -901,6 +1452,7 @@ async fn finalize_roku_discovery(
                 room: None,
                 configured: false,
                 firetv_config: None,
+                webos_config: None,
                 favorites: Vec::new(),
                 hidden_apps: Vec::new(),
                 device_info: Some(info.clone()),
@@ -974,6 +1526,8 @@ pub struct SetupScannedDevice {
     pub adb_port_open: bool,
     pub already_configured_id: Option<String>,
     pub rtt_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webos_config: Option<LgWebOsConfig>,
 }
 
 #[derive(Debug, Serialize)]
@@ -999,6 +1553,8 @@ pub struct SetupSaveRequest {
     pub room: String,
     #[serde(default)]
     pub firetv_config: Option<FireTvConfig>,
+    #[serde(default)]
+    pub webos_config: Option<LgWebOsConfig>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1082,32 +1638,47 @@ async fn post_setup_scan(
     };
 
     let mut dial_descs = Vec::new();
+    let mut webos_descs = Vec::new();
     let mut firetv_port_hits: Vec<(PrivateIpv4, u16)> = Vec::new();
+    let mut webos_port_hits: Vec<(PrivateIpv4, u16)> = Vec::new();
 
     if let Some(raw_ip) = manual_ip {
         let parsed = PrivateIpv4::parse(&raw_ip)?;
         push_roku(parsed);
-        // Probe Fire TV ports directly on manual IP
-        if state.firetv.probe_reachable(parsed, 500).await {
+        let (webos_probe, ftv_reachable) = tokio::join!(
+            state.webos.probe_port(parsed, 500),
+            state.firetv.probe_reachable(parsed, 500),
+        );
+        if let Some((port, _use_ssl)) = webos_probe {
+            webos_port_hits.push((parsed, port));
+        } else if ftv_reachable {
             firetv_port_hits.push((parsed, 8080));
         }
     } else {
         for dev in &existing_devices {
             if let Some(ip) = dev.ip {
-                if dev.kind == DeviceKind::RokuEcp {
-                    push_roku(ip);
-                } else {
-                    firetv_port_hits.push((ip, 8080));
+                match dev.kind {
+                    DeviceKind::RokuEcp => push_roku(ip),
+                    DeviceKind::FireTv => firetv_port_hits.push((ip, 8080)),
+                    DeviceKind::LgWebOs => {
+                        let p = dev
+                            .webos_config
+                            .as_ref()
+                            .map(|c| c.port)
+                            .unwrap_or(3001);
+                        webos_port_hits.push((ip, p));
+                    }
                 }
             }
         }
 
         let local_lan = state.lan.detect_local_lan_ip().await;
 
-        // Parallel SSDP ECP + SSDP DIAL
-        let (ecp_res, dial_res) = tokio::join!(
+        // Parallel SSDP ECP + SSDP DIAL + SSDP LG webOS
+        let (ecp_res, dial_res, webos_res) = tokio::join!(
             state.lan.ssdp_discover(local_lan, 1400),
             state.lan.ssdp_discover_dial(local_lan, 1400),
+            state.lan.ssdp_discover_webos(local_lan, 1400),
         );
 
         if let Ok(ssdp_ips) = ecp_res {
@@ -1118,6 +1689,9 @@ async fn post_setup_scan(
         if let Ok(descs) = dial_res {
             dial_descs = descs;
         }
+        if let Ok(descs) = webos_res {
+            webos_descs = descs;
+        }
 
         if let Some(mac) = state.current_mac().await {
             if let Ok(Some(arp_ip)) = state.lan.arp_lookup_by_mac(&mac).await {
@@ -1126,11 +1700,12 @@ async fn post_setup_scan(
         }
 
         if let Some(base_ip) = local_lan.and_then(|ip| PrivateIpv4::new(ip).ok()) {
-            let (ecp_scan, ftv_scan) = tokio::join!(
+            let (ecp_scan, ftv_scan, webos_scan) = tokio::join!(
                 state.lan.scan_subnet_ecp(base_ip, 350),
                 state
                     .lan
                     .scan_subnet_ports(base_ip, &[8009, 8080, 5555], 350),
+                state.lan.scan_subnet_ports(base_ip, &[3001, 3000], 350),
             );
             if let Ok(scan_ips) = ecp_scan {
                 for ip in scan_ips {
@@ -1139,6 +1714,9 @@ async fn post_setup_scan(
             }
             if let Ok(hits) = ftv_scan {
                 firetv_port_hits.extend(hits);
+            }
+            if let Ok(hits) = webos_scan {
+                webos_port_hits.extend(hits);
             }
         }
     }
@@ -1170,11 +1748,147 @@ async fn post_setup_scan(
                 adb_port_open: false,
                 already_configured_id,
                 rtt_ms,
+                webos_config: None,
             });
         }
     }
 
-    // 2. Collect Fire TV candidates (SSDP DIAL + port hits excluding confirmed Roku TVs & non-Amazon DIAL hosts)
+    // 2. Collect LG webOS candidates (SSDP webos-second-screen:1 + :3001/:3000 port hits)
+    // Confirmed LG webOS IPs are recorded in `webos_ips` so they are excluded from Fire TV DIAL candidates.
+    let mut webos_ips = HashSet::new();
+    for desc in webos_descs {
+        if roku_ips.contains(&desc.ip) || !desc.is_lg_webos() {
+            continue;
+        }
+        if !webos_ips.insert(desc.ip) {
+            continue;
+        }
+        let serial = desc.udn.clone().unwrap_or_default();
+        let already_configured_id = find_existing_id(DeviceKind::LgWebOs, desc.ip, &serial);
+        let existing_dev = existing_devices
+            .iter()
+            .find(|d| Some(&d.id) == already_configured_id.as_ref());
+        let existing_cfg = existing_dev.and_then(|d| d.webos_config.as_ref());
+        let requires_pin = !existing_cfg.is_some_and(LgWebOsConfig::has_client_key);
+        let mac = desc
+            .wakeup_mac
+            .clone()
+            .or_else(|| existing_dev.and_then(|d| d.mac.map(|m| m.to_string())));
+        let mac = if mac.is_some() {
+            mac
+        } else {
+            state
+                .lan
+                .arp_lookup_by_ip(desc.ip)
+                .await
+                .ok()
+                .flatten()
+                .map(|m| m.to_string())
+        };
+        devices.push(SetupScannedDevice {
+            kind: DeviceKind::LgWebOs,
+            ip: desc.ip.to_string(),
+            friendly_name: desc
+                .friendly_name
+                .or_else(|| existing_dev.and_then(|d| d.friendly_name.clone()))
+                .unwrap_or_else(|| "LG webOS TV".to_string()),
+            model_name: desc
+                .model_number
+                .or(desc.model_name)
+                .or_else(|| existing_dev.and_then(|d| d.model_name.clone()))
+                .unwrap_or_else(|| "LG webOS".to_string()),
+            serial,
+            mac,
+            power_mode: "PowerOn".to_string(),
+            ecp_mode: Some(
+                existing_cfg
+                    .map(|c| {
+                        if c.use_ssl {
+                            "webos_ssap_wss"
+                        } else {
+                            "webos_ssap_ws"
+                        }
+                    })
+                    .unwrap_or("webos_ssap_wss")
+                    .to_string(),
+            ),
+            ecp_permissive: false,
+            supports_wowlan: true,
+            requires_pin,
+            adb_port_open: false,
+            already_configured_id,
+            rtt_ms: 15,
+            webos_config: existing_cfg.map(LgWebOsConfig::redacted_for_summary),
+        });
+    }
+
+    for (ip, _port) in webos_port_hits {
+        if roku_ips.contains(&ip) || webos_ips.contains(&ip) {
+            continue;
+        }
+        let started = Instant::now();
+        let Some((port, use_ssl)) = state.webos.probe_port(ip, 450).await else {
+            continue;
+        };
+        let rtt_ms = started.elapsed().as_millis() as u64;
+        if !webos_ips.insert(ip) {
+            continue;
+        }
+        let already_configured_id = find_existing_id(DeviceKind::LgWebOs, ip, "");
+        let existing_dev = existing_devices
+            .iter()
+            .find(|d| Some(&d.id) == already_configured_id.as_ref());
+        let existing_cfg = existing_dev.and_then(|d| d.webos_config.as_ref());
+        let requires_pin = !existing_cfg.is_some_and(LgWebOsConfig::has_client_key);
+        let mac = existing_dev.and_then(|d| d.mac.map(|m| m.to_string()));
+        let mac = if mac.is_some() {
+            mac
+        } else {
+            state
+                .lan
+                .arp_lookup_by_ip(ip)
+                .await
+                .ok()
+                .flatten()
+                .map(|m| m.to_string())
+        };
+        let redacted_cfg = existing_cfg.map(LgWebOsConfig::redacted_for_summary).or_else(|| {
+            Some(LgWebOsConfig {
+                port,
+                use_ssl,
+                ..LgWebOsConfig::default()
+            })
+        });
+        devices.push(SetupScannedDevice {
+            kind: DeviceKind::LgWebOs,
+            ip: ip.to_string(),
+            friendly_name: existing_dev
+                .and_then(|d| d.friendly_name.clone())
+                .unwrap_or_else(|| "LG webOS TV".to_string()),
+            model_name: existing_dev
+                .and_then(|d| d.model_name.clone())
+                .unwrap_or_else(|| "LG webOS".to_string()),
+            serial: existing_dev
+                .and_then(|d| d.serial.clone())
+                .unwrap_or_default(),
+            mac,
+            power_mode: "PowerOn".to_string(),
+            ecp_mode: Some(if use_ssl {
+                "webos_ssap_wss".to_string()
+            } else {
+                "webos_ssap_ws".to_string()
+            }),
+            ecp_permissive: false,
+            supports_wowlan: true,
+            requires_pin,
+            adb_port_open: false,
+            already_configured_id,
+            rtt_ms,
+            webos_config: redacted_cfg,
+        });
+    }
+
+    // 3. Collect Fire TV candidates (SSDP DIAL + port hits excluding confirmed Roku TVs, LG webOS TVs & non-Amazon DIAL hosts)
     let mut seen_firetv_ips = HashSet::new();
     let mut non_amazon_dial_ips = HashSet::new();
     let adb_open_ips: HashSet<PrivateIpv4> = firetv_port_hits
@@ -1184,7 +1898,7 @@ async fn post_setup_scan(
         .collect();
 
     for desc in dial_descs {
-        if roku_ips.contains(&desc.ip) {
+        if roku_ips.contains(&desc.ip) || webos_ips.contains(&desc.ip) {
             continue;
         }
         if !desc.is_amazon_fire_tv() {
@@ -1219,11 +1933,12 @@ async fn post_setup_scan(
             adb_port_open: adb_open_ips.contains(&desc.ip),
             already_configured_id,
             rtt_ms: 15,
+            webos_config: None,
         });
     }
 
     for (ip, port) in firetv_port_hits {
-        if roku_ips.contains(&ip) || non_amazon_dial_ips.contains(&ip) {
+        if roku_ips.contains(&ip) || webos_ips.contains(&ip) || non_amazon_dial_ips.contains(&ip) {
             continue;
         }
         let already_configured_id = find_existing_id(DeviceKind::FireTv, ip, "");
@@ -1268,6 +1983,7 @@ async fn post_setup_scan(
             adb_port_open: adb_open_ips.contains(&ip),
             already_configured_id,
             rtt_ms,
+            webos_config: None,
         });
     }
 
@@ -1328,12 +2044,26 @@ async fn post_setup_save(
         }
     }
 
-    let final_mac = parsed_mac.or_else(|| {
-        live_roku
-            .as_ref()
-            .and_then(|d| d.mac_address.as_deref())
-            .and_then(|s| MacAddress::parse(s).ok())
-    });
+    let live_webos_port = if req.kind == DeviceKind::LgWebOs {
+        state.webos.probe_port(ip, 450).await
+    } else {
+        None
+    };
+
+    let arp_mac_fallback = if parsed_mac.is_none() && req.kind == DeviceKind::LgWebOs {
+        state.lan.arp_lookup_by_ip(ip).await.ok().flatten()
+    } else {
+        None
+    };
+
+    let final_mac = parsed_mac
+        .or_else(|| {
+            live_roku
+                .as_ref()
+                .and_then(|d| d.mac_address.as_deref())
+                .and_then(|s| MacAddress::parse(s).ok())
+        })
+        .or(arp_mac_fallback);
     let final_serial = req
         .serial
         .as_deref()
@@ -1351,6 +2081,7 @@ async fn post_setup_save(
         .or_else(|| match req.kind {
             DeviceKind::RokuEcp => Some("Roku TV".to_string()),
             DeviceKind::FireTv => Some("Fire TV Stick".to_string()),
+            DeviceKind::LgWebOs => Some("LG webOS TV".to_string()),
         });
     let final_model = req
         .model_name
@@ -1363,19 +2094,30 @@ async fn post_setup_save(
     let (saved_summary, active_device_id, summaries) = {
         let mut reg = state.registry.write().await;
 
-        // If we are saving our first configured Roku TV and an unconfigured "roku-env" placeholder exists, replace it cleanly
         let requested_id = req
             .id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .filter(|id| {
-                reg.get(id)
-                    .map(|existing| existing.kind == req.kind)
-                    .unwrap_or(true)
-            })
             .map(str::to_string);
 
+        // Refuse to overwrite an existing device of a different DeviceKind
+        if let Some(ref id) = requested_id {
+            if let Some(existing) = reg.get(id) {
+                if existing.kind != req.kind {
+                    return Err(DiagnosticIncident::invalid_request(
+                        format!(
+                            "El dispositivo '{id}' pertenece al tipo '{:?}' y no puede sobrescribirse como '{:?}'.",
+                            existing.kind, req.kind
+                        ),
+                        "Guarda el nuevo televisor sin reutilizar el ID de un dispositivo de otra marca.",
+                    )
+                    .into());
+                }
+            }
+        }
+
+        // If we are saving our first configured Roku TV and an unconfigured "roku-env" placeholder exists, replace it cleanly
         let existing_match_id = if let Some(ref id) = requested_id {
             if reg.get(id).is_some() {
                 Some(id.clone())
@@ -1451,12 +2193,41 @@ async fn post_setup_save(
             None
         };
 
-        let online = live_roku.is_some() || live_ftv_status.is_some();
+        let merged_webos_cfg = if req.kind == DeviceKind::LgWebOs {
+            let prev_cfg = existing_prev
+                .as_ref()
+                .and_then(|p| p.webos_config.as_ref());
+            let mut cfg = req
+                .webos_config
+                .clone()
+                .unwrap_or_else(|| prev_cfg.cloned().unwrap_or_default());
+            // Preserve existing client_key if caller omitted it or echoed the redacted summary placeholder
+            let incoming_key_usable = cfg
+                .client_key
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|k| !k.is_empty() && k != "***paired***");
+            if !incoming_key_usable {
+                cfg.client_key = prev_cfg.and_then(|p| p.client_key.clone());
+            }
+            if cfg.sw_version.is_none() {
+                cfg.sw_version = prev_cfg.and_then(|p| p.sw_version.clone());
+            }
+            if let Some((port, use_ssl)) = live_webos_port {
+                cfg.port = port;
+                cfg.use_ssl = use_ssl;
+            }
+            Some(cfg)
+        } else {
+            None
+        };
+
+        let online = live_roku.is_some() || live_ftv_status.is_some() || live_webos_port.is_some();
         let power_mode = live_roku
             .as_ref()
             .map(|d| d.power_mode.clone())
             .unwrap_or_else(|| {
-                if live_ftv_status.is_some() {
+                if live_ftv_status.is_some() || live_webos_port.is_some() {
                     PowerMode::PowerOn
                 } else {
                     PowerMode::Unknown("unknown".to_string())
@@ -1474,6 +2245,7 @@ async fn post_setup_save(
             room: Some(room),
             configured: true,
             firetv_config: merged_firetv_cfg,
+            webos_config: merged_webos_cfg,
             favorites: existing_prev
                 .as_ref()
                 .map(|p| p.favorites.clone())

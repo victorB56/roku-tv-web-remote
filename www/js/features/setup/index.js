@@ -3,8 +3,8 @@ import { openModal } from '../../shared/dialog.js';
 
 /**
  * Guided 3-Step Initial Setup Wizard (Zero-Clutter Onboarding):
- * Step 1: Auto-scan Wi-Fi & tap your Roku TV or Fire TV Stick
- * Step 2: Tap Room (+ auto-display & auto-verify 4-digit PIN on Fire TV)
+ * Step 1: Auto-scan Wi-Fi & tap your Roku TV, Fire TV Stick, or LG webOS TV
+ * Step 2: Tap Room (+ auto 1-touch PROMPT / 8-digit PIN on LG webOS, or 4-digit PIN on Fire TV)
  * Step 3: Done! Add another TV or start controlling
  */
 export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
@@ -25,6 +25,7 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
   const btnProbeIp = document.getElementById('btn-setup-probe-ip');
   const btnKindRoku = document.getElementById('setup-kind-roku');
   const btnKindFireTv = document.getElementById('setup-kind-firetv');
+  const btnKindWebOs = document.getElementById('setup-kind-webos');
 
   const selectedDot = document.getElementById('setup-selected-dot');
   const selectedName = document.getElementById('setup-selected-name');
@@ -41,7 +42,7 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
   const roomChipsBox = document.getElementById('setup-room-chips');
   const roomInput = document.getElementById('setup-room-input');
   const ipInput = document.getElementById('setup-ip-input');
-  const macInput = document.getElementById('setup-mac-input');
+  const macInput = document.getElementById('setup-mac-input') || document.getElementById('input-setup-mac');
   const macLabel = document.getElementById('setup-mac-label');
   const advancedDetails = document.getElementById('setup-advanced-details');
 
@@ -57,6 +58,17 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
   const adbStatusPill = document.getElementById('setup-firetv-adb-status');
   const cecVolCheck = document.getElementById('setup-firetv-cec-vol');
 
+  // LG webOS Dual Pairing Card elements
+  const webOsCard = document.getElementById('setup-webos-card');
+  const webOsHint = document.getElementById('setup-webos-hint');
+  const webOsStatusPill = document.getElementById('setup-webos-status');
+  const webOsPromptRow = document.getElementById('setup-webos-prompt-row');
+  const btnWebOsRetryPrompt = document.getElementById('btn-webos-retry-prompt');
+  const webOsPinRow = document.getElementById('setup-webos-pin-row');
+  const webOsPinInput = document.getElementById('setup-webos-pin');
+  const btnWebOsPinRetry = document.getElementById('btn-webos-pin-retry');
+  const btnWebOsToggleMode = document.getElementById('btn-webos-toggle-mode');
+
   const btnSave = document.getElementById('btn-setup-save');
   const btnDeleteDevice = document.getElementById('btn-setup-delete-device');
 
@@ -71,8 +83,40 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
   let pinVerified = false;
   let pinAutoRequestedForIp = '';
 
+  // LG webOS Pairing State
+  let webOsMode = 'prompt'; // 'prompt' | 'pin'
+  let webOsPaired = false;
+  let webOsPinVerifying = false;
+  let pairedWebOsKey = null;
+  let pairedWebOsPort = 3001;
+  let pairedWebOsSsl = true;
+  let pairedWebOsSwVersion = null;
+  let webOsAbortController = null;
+  let webOsAttemptSeq = 0;
+
+  const normalizeKind = (kind) => {
+    if (kind === 'lg_webos') return 'lg_webos';
+    if (kind === 'fire_tv') return 'fire_tv';
+    return 'roku_ecp';
+  };
+
+  const cancelWebOsPairingAttempt = () => {
+    webOsAttemptSeq += 1;
+    if (webOsAbortController) {
+      webOsAbortController.abort();
+      webOsAbortController = null;
+    }
+  };
+
+  dialogSetup?.addEventListener('close', () => {
+    cancelWebOsPairingAttempt();
+  });
+
   const goToStep = (step) => {
     currentStep = step;
+    if (step !== 2) {
+      cancelWebOsPairingAttempt();
+    }
     if (step1El) step1El.hidden = step !== 1;
     if (step2Form) step2Form.hidden = step !== 2;
     if (step3El) step3El.hidden = step !== 3;
@@ -85,11 +129,13 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
   };
 
   const setManualKind = (kind) => {
-    manualKind = kind === 'fire_tv' ? 'fire_tv' : 'roku_ecp';
+    manualKind = normalizeKind(kind);
     btnKindRoku?.classList.toggle('is-active', manualKind === 'roku_ecp');
     btnKindRoku?.setAttribute('aria-pressed', String(manualKind === 'roku_ecp'));
     btnKindFireTv?.classList.toggle('is-active', manualKind === 'fire_tv');
     btnKindFireTv?.setAttribute('aria-pressed', String(manualKind === 'fire_tv'));
+    btnKindWebOs?.classList.toggle('is-active', manualKind === 'lg_webos');
+    btnKindWebOs?.setAttribute('aria-pressed', String(manualKind === 'lg_webos'));
   };
 
   btnKindRoku?.addEventListener('click', () => {
@@ -99,6 +145,10 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
   btnKindFireTv?.addEventListener('click', () => {
     haptic(8);
     setManualKind('fire_tv');
+  });
+  btnKindWebOs?.addEventListener('click', () => {
+    haptic(8);
+    setManualKind('lg_webos');
   });
 
   const setPinStatus = (ok, label) => {
@@ -113,6 +163,25 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
     if (!adbStatusPill) return;
     adbStatusPill.textContent = label;
     adbStatusPill.className = `ecp-pill ${ok ? 'ecp-pill--ok' : 'ecp-pill--warn'}`;
+  };
+
+  const setWebOsStatus = (ok, label) => {
+    webOsPaired = ok;
+    if (!webOsStatusPill) return;
+    webOsStatusPill.textContent = label;
+    webOsStatusPill.className = `ecp-pill ${ok ? 'ecp-pill--ok' : 'ecp-pill--warn'}`;
+  };
+
+  const setWebOsModeUi = (mode) => {
+    webOsMode = mode === 'pin' ? 'pin' : 'prompt';
+    const isPin = webOsMode === 'pin';
+    if (webOsPromptRow) webOsPromptRow.hidden = isPin;
+    if (webOsPinRow) webOsPinRow.hidden = !isPin;
+    if (btnWebOsToggleMode) {
+      btnWebOsToggleMode.textContent = isPin
+        ? '← Volver a aviso "Aceptar" en pantalla'
+        : '¿Tu TV muestra un código PIN de 8 dígitos?';
+    }
   };
 
   const syncRoomChips = () => {
@@ -136,22 +205,205 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
   roomInput?.addEventListener('input', syncRoomChips);
 
   const updateSelectedBanner = () => {
-    const kind = deviceKindInput?.value || 'roku_ecp';
+    const kind = normalizeKind(deviceKindInput?.value);
+    const isWebOs = kind === 'lg_webos';
     const isFireTv = kind === 'fire_tv';
     if (selectedDot) {
       selectedDot.dataset.kind = kind;
-      selectedDot.textContent = isFireTv ? '🔥' : '📺';
+      selectedDot.classList.toggle('wizard-brand-dot--webos', isWebOs);
+      selectedDot.textContent = isWebOs ? '✨' : isFireTv ? '🔥' : '📺';
     }
     if (selectedName) {
-      selectedName.textContent = friendlyInput?.value || (isFireTv ? 'Amazon Fire TV Stick' : 'Roku TV');
+      selectedName.textContent =
+        friendlyInput?.value || (isWebOs ? 'LG webOS TV' : isFireTv ? 'Amazon Fire TV Stick' : 'Roku TV');
     }
     if (selectedMeta) {
-      selectedMeta.textContent = `${isFireTv ? 'Fire TV' : 'Roku TV'} · ${ipInput?.value || ''}`;
+      const brandLabel = isWebOs ? 'LG webOS' : isFireTv ? 'Fire TV' : 'Roku TV';
+      selectedMeta.textContent = `${brandLabel} · ${ipInput?.value || ''}`;
     }
     if (fireTvSection) fireTvSection.hidden = !isFireTv;
     if (fireTvAdbWrap) fireTvAdbWrap.hidden = !isFireTv;
+    if (webOsCard) webOsCard.hidden = !isWebOs;
     if (macLabel) macLabel.textContent = isFireTv ? 'MAC Wi-Fi (opcional)' : 'MAC Wi-Fi (WoWLAN)';
   };
+
+  const applyWebOsPairResult = (res) => {
+    if (res?.client_key && res.client_key !== '***paired***') {
+      pairedWebOsKey = res.client_key;
+    }
+    if (typeof res?.port === 'number') {
+      pairedWebOsPort = res.port;
+    }
+    if (typeof res?.use_ssl === 'boolean') {
+      pairedWebOsSsl = res.use_ssl;
+    }
+    if (res?.sw_version) {
+      pairedWebOsSwVersion = res.sw_version;
+    }
+    if (res?.mac && macInput) {
+      macInput.value = res.mac;
+    }
+    if (res?.model_name && modelInput && !modelInput.value) {
+      modelInput.value = res.model_name;
+    }
+    if (
+      res?.friendly_name &&
+      friendlyInput &&
+      (!friendlyInput.value || friendlyInput.value === 'LG webOS TV')
+    ) {
+      friendlyInput.value = res.friendly_name;
+    }
+    updateSelectedBanner();
+    setWebOsStatus(true, 'Vinculada ✓');
+    if (webOsHint) {
+      webOsHint.textContent = '¡Vinculación completada! Ahora elige la habitación y toca Guardar TV.';
+    }
+    haptic([12, 30, 12]);
+    showToast('TV LG webOS vinculada correctamente');
+  };
+
+  // Mode A: Automatic 1-Touch Prompt on LG TV screen (waits up to 50s)
+  const startWebOsPromptPairing = async (ip, { silent = false } = {}) => {
+    const cleanIp = (ip || ipInput?.value || '').trim();
+    if (!cleanIp) return;
+
+    cancelWebOsPairingAttempt();
+    setWebOsModeUi('prompt');
+    const seq = ++webOsAttemptSeq;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    webOsAbortController = controller;
+
+    setWebOsStatus(false, 'Esperando TV…');
+    if (webOsHint) {
+      webOsHint.innerHTML = 'Mira tu TV LG y pulsa <strong>Aceptar</strong> con tu control remoto…';
+    }
+    if (!silent) {
+      showToast('Aviso enviado a tu TV LG — pulsa Aceptar');
+    }
+
+    try {
+      const devId = deviceIdInput?.value.trim() || null;
+      const res = await transport.startWebOsPairing(cleanIp, 'prompt', devId, {
+        signal: controller?.signal,
+      });
+      if (seq !== webOsAttemptSeq) return;
+      if (res?.paired) {
+        applyWebOsPairResult(res);
+      } else {
+        setWebOsStatus(false, 'Reintentar');
+      }
+    } catch (err) {
+      if (seq !== webOsAttemptSeq || controller?.signal.aborted) return;
+      setWebOsStatus(false, 'Reintentar');
+      if (webOsHint) {
+        webOsHint.textContent =
+          'No recibimos confirmación a tiempo. Pulsa "↻ Reintentar aviso en TV" o usa código PIN de 8 dígitos.';
+      }
+      if (!silent || err?.code !== 'REQUEST_TIMEOUT') {
+        onRcaError(err);
+      }
+    }
+  };
+
+  // Mode B: 8-Digit PIN on LG TV screen
+  const startWebOsPinPairing = async (ip, { silent = false } = {}) => {
+    const cleanIp = (ip || ipInput?.value || '').trim();
+    if (!cleanIp) return;
+
+    cancelWebOsPairingAttempt();
+    setWebOsModeUi('pin');
+    if (webOsPinInput) webOsPinInput.value = '';
+    const seq = ++webOsAttemptSeq;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    webOsAbortController = controller;
+
+    setWebOsStatus(false, 'Mostrando PIN…');
+    if (webOsHint) {
+      webOsHint.textContent = 'Solicitando código PIN de 8 dígitos en tu TV LG…';
+    }
+    if (btnWebOsPinRetry) btnWebOsPinRetry.disabled = true;
+
+    try {
+      const devId = deviceIdInput?.value.trim() || null;
+      const res = await transport.startWebOsPairing(cleanIp, 'pin', devId, {
+        signal: controller?.signal,
+      });
+      if (seq !== webOsAttemptSeq) return;
+      if (typeof res?.port === 'number') pairedWebOsPort = res.port;
+      if (typeof res?.use_ssl === 'boolean') pairedWebOsSsl = res.use_ssl;
+
+      if (res?.paired) {
+        applyWebOsPairResult(res);
+        return;
+      }
+
+      setWebOsStatus(false, 'PIN en TV');
+      if (webOsHint) {
+        webOsHint.textContent = 'Escribe el código PIN de 8 dígitos que aparece en tu TV LG:';
+      }
+      if (!silent) showToast('PIN de 8 dígitos mostrado en tu TV LG');
+      webOsPinInput?.focus();
+    } catch (err) {
+      if (seq !== webOsAttemptSeq || controller?.signal.aborted) return;
+      setWebOsStatus(false, 'Reintentar PIN');
+      onRcaError(err);
+    } finally {
+      if (btnWebOsPinRetry) btnWebOsPinRetry.disabled = false;
+    }
+  };
+
+  const verifyWebOsPinNow = async () => {
+    const cleanIp = ipInput?.value.trim() || '';
+    const pin = webOsPinInput?.value.trim() || '';
+    if (!cleanIp || pin.length !== 8 || webOsPinVerifying) return;
+
+    webOsPinVerifying = true;
+    setWebOsStatus(false, 'Verificando…');
+    try {
+      const devId = deviceIdInput?.value.trim() || null;
+      const res = await transport.verifyWebOsPin(cleanIp, pin, devId);
+      if (res?.paired) {
+        applyWebOsPairResult(res);
+      } else {
+        setWebOsStatus(false, 'PIN inválido');
+      }
+    } catch (err) {
+      setWebOsStatus(false, 'PIN inválido');
+      onRcaError(err);
+      webOsPinInput?.select();
+    } finally {
+      webOsPinVerifying = false;
+    }
+  };
+
+  btnWebOsRetryPrompt?.addEventListener('click', () => {
+    haptic(10);
+    startWebOsPromptPairing(ipInput?.value.trim(), { silent: false });
+  });
+
+  btnWebOsToggleMode?.addEventListener('click', () => {
+    haptic(10);
+    const cleanIp = ipInput?.value.trim();
+    if (webOsMode === 'prompt') {
+      startWebOsPinPairing(cleanIp, { silent: false });
+    } else {
+      startWebOsPromptPairing(cleanIp, { silent: false });
+    }
+  });
+
+  btnWebOsPinRetry?.addEventListener('click', () => {
+    haptic(10);
+    startWebOsPinPairing(ipInput?.value.trim(), { silent: false });
+  });
+
+  // Auto-verify on 8th digit for LG webOS PIN!
+  webOsPinInput?.addEventListener('input', () => {
+    const digits = webOsPinInput.value.replace(/\D/g, '').slice(0, 8);
+    if (webOsPinInput.value !== digits) webOsPinInput.value = digits;
+    if (digits.length === 8 && !webOsPaired && !webOsPinVerifying) {
+      verifyWebOsPinNow();
+    }
+  });
 
   const requestFireTvPin = async (ip, { silent = false } = {}) => {
     if (!ip) return;
@@ -214,8 +466,19 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
     verifyFireTvPin();
   });
 
+  const isWebOsDeviceAlreadyPaired = (dev, matchedExisting) => {
+    if (dev.paired === true || dev.has_client_key === true) return true;
+    if (dev.requires_pairing === true || dev.requires_pin === true) return false;
+    if (matchedExisting) {
+      if (matchedExisting.webos_config?.client_key) return true;
+      if (matchedExisting.capabilities?.requires_pairing_pin === false) return true;
+    }
+    return Boolean(dev.already_configured_id && dev.requires_pin === false);
+  };
+
   const enterStep2WithDevice = (dev) => {
-    const kind = dev.kind === 'fire_tv' ? 'fire_tv' : 'roku_ecp';
+    cancelWebOsPairingAttempt();
+    const kind = normalizeKind(dev.kind);
     // Never overwrite a device of a different kind
     const existingList = store.getState().devices || [];
     const matchedExisting = dev.already_configured_id
@@ -231,6 +494,7 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
     if (modelInput) modelInput.value = dev.model_name || matchedExisting?.model_name || '';
     if (roomInput) roomInput.value = matchedExisting?.room || '';
     if (pinInput) pinInput.value = '';
+    if (webOsPinInput) webOsPinInput.value = '';
     if (btnDeleteDevice) btnDeleteDevice.hidden = !matchedExisting;
 
     if (kind === 'fire_tv') {
@@ -245,15 +509,35 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
       setAdbStatus(false, dev.adb_port_open ? 'ADB listo' : 'No vinculado');
       if (cecVolCheck) cecVolCheck.checked = false;
       if (wallPowerCheck) wallPowerCheck.checked = true;
+    } else if (kind === 'lg_webos') {
+      const existingCfg = dev.webos_config || matchedExisting?.webos_config || null;
+      pairedWebOsKey = null;
+      pairedWebOsPort = existingCfg?.port || dev.port || 3001;
+      pairedWebOsSsl = existingCfg?.use_ssl !== undefined ? existingCfg.use_ssl : (dev.use_ssl ?? true);
+      pairedWebOsSwVersion = existingCfg?.sw_version || dev.sw_version || null;
+      const hasClientKey = isWebOsDeviceAlreadyPaired(dev, matchedExisting);
+
+      setWebOsModeUi(existingCfg?.pairing_type === 'pin' && !hasClientKey ? 'pin' : 'prompt');
+      setWebOsStatus(hasClientKey, hasClientKey ? 'Vinculada ✓' : 'Esperando TV…');
+      if (webOsHint) {
+        if (hasClientKey) {
+          webOsHint.textContent =
+            'Esta TV LG webOS ya está vinculada; puedes cambiar su habitación o volver a vincular si lo necesitas.';
+        } else {
+          webOsHint.innerHTML = 'Mira tu TV LG y pulsa <strong>Aceptar</strong> con tu control remoto…';
+        }
+      }
     }
 
     syncRoomChips();
     updateSelectedBanner();
     goToStep(2);
 
-    // Auto-trigger PIN on TV for new Fire TV sticks so user has 0 extra taps!
+    // Auto-trigger pairing on TV so user has 0 extra taps!
     if (kind === 'fire_tv' && dev.requires_pin && dev.ip && pinAutoRequestedForIp !== dev.ip) {
       requestFireTvPin(dev.ip, { silent: true });
+    } else if (kind === 'lg_webos' && !isWebOsDeviceAlreadyPaired(dev, matchedExisting) && dev.ip) {
+      startWebOsPromptPairing(dev.ip, { silent: true });
     }
   };
 
@@ -265,29 +549,40 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
       return;
     }
 
+    const existingList = store.getState().devices || [];
     devicesList.replaceChildren();
     for (const dev of devices) {
-      const kind = dev.kind === 'fire_tv' ? 'fire_tv' : 'roku_ecp';
+      const kind = normalizeKind(dev.kind);
+      const isWebOs = kind === 'lg_webos';
       const isFireTv = kind === 'fire_tv';
+      const matchedExisting = dev.already_configured_id
+        ? existingList.find((d) => d.id === dev.already_configured_id && d.kind === kind)
+        : null;
 
       const card = document.createElement('button');
       card.type = 'button';
       card.className = 'wizard-tv-card';
       card.dataset.kind = kind;
 
-      const badgeText = isFireTv
-        ? dev.requires_pin
-          ? 'Fire TV · PIN en pantalla'
-          : 'Fire TV · Vinculado'
-        : dev.ecp_permissive
-          ? 'Roku TV · Lista'
-          : 'Roku TV · Revisar permisos';
+      let badgeText;
+      if (isWebOs) {
+        const paired = isWebOsDeviceAlreadyPaired(dev, matchedExisting);
+        badgeText = paired ? 'LG webOS · Vinculada' : 'LG webOS · Toca para vincular';
+      } else if (isFireTv) {
+        badgeText = dev.requires_pin ? 'Fire TV · PIN en pantalla' : 'Fire TV · Vinculado';
+      } else {
+        badgeText = dev.ecp_permissive ? 'Roku TV · Lista' : 'Roku TV · Revisar permisos';
+      }
+
+      const brandIcon = isWebOs ? '✨' : isFireTv ? '🔥' : '📺';
+      const brandDotClass = isWebOs ? 'wizard-brand-dot wizard-brand-dot--webos' : 'wizard-brand-dot';
+      const fallbackName = isWebOs ? 'LG webOS TV' : isFireTv ? 'Amazon Fire TV Stick' : 'Roku TV';
 
       card.innerHTML = `
         <div class="wizard-tv-card__left">
-          <span class="wizard-brand-dot" data-kind="${kind}" aria-hidden="true">${isFireTv ? '🔥' : '📺'}</span>
+          <span class="${brandDotClass}" data-kind="${kind}" aria-hidden="true">${brandIcon}</span>
           <div class="wizard-tv-card__text">
-            <span class="wizard-tv-card__name">${escapeHtml(dev.friendly_name || (isFireTv ? 'Amazon Fire TV Stick' : 'Roku TV'))}</span>
+            <span class="wizard-tv-card__name">${escapeHtml(dev.friendly_name || fallbackName)}</span>
             <span class="wizard-tv-card__sub">${escapeHtml(badgeText)} · ${escapeHtml(dev.ip)}</span>
           </div>
         </div>
@@ -306,7 +601,7 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
     if (btnScan) btnScan.disabled = true;
     if (btnProbeIp) btnProbeIp.disabled = true;
     if (devicesList) {
-      devicesList.innerHTML = '<p class="empty-state">Buscando Roku TV y Fire TV Stick en tu Wi-Fi…</p>';
+      devicesList.innerHTML = '<p class="empty-state">Buscando Roku TV, Fire TV y LG webOS en tu Wi-Fi…</p>';
     }
     try {
       const res = await transport.scanSetup(manualIp);
@@ -314,12 +609,18 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
       if (manualIp && found.length === 1) {
         enterStep2WithDevice(found[0]);
       } else if (manualIp && found.length === 0) {
-        // Allow continuing manually even if TV is currently sleeping
+        // Allow continuing manually even if TV is currently sleeping or firewall blocks multicast
+        const fallbackName =
+          manualKind === 'lg_webos'
+            ? 'LG webOS TV'
+            : manualKind === 'fire_tv'
+              ? 'Amazon Fire TV Stick'
+              : 'Roku TV';
         enterStep2WithDevice({
           kind: manualKind,
           ip: manualIp,
-          friendly_name: manualKind === 'fire_tv' ? 'Amazon Fire TV Stick' : 'Roku TV',
-          requires_pin: manualKind === 'fire_tv',
+          friendly_name: fallbackName,
+          requires_pin: manualKind === 'fire_tv' || manualKind === 'lg_webos',
         });
       } else {
         renderDevices(found);
@@ -335,6 +636,7 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
 
   const openSetup = async ({ mode = 'add', autoScan = true, openAdb = false } = {}) => {
     pinAutoRequestedForIp = '';
+    cancelWebOsPairingAttempt();
     if (manualDetails) manualDetails.open = false;
     if (advancedDetails) advancedDetails.open = Boolean(openAdb);
 
@@ -344,7 +646,7 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
         state.devices.find((d) => d.id === state.active_device_id) || state.devices[0] || null;
       if (activeDev) {
         if (titleEl) titleEl.textContent = 'Editar TV y Habitación';
-        if (descEl) descEl.textContent = 'Cambia la habitación, vincula ADB o agrega otra TV.';
+        if (descEl) descEl.textContent = 'Cambia la habitación, vincula tu TV o agrega otra.';
         enterStep2WithDevice({
           kind: activeDev.kind,
           ip: activeDev.ip,
@@ -353,7 +655,10 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
           friendly_name: activeDev.friendly_name,
           model_name: activeDev.model_name,
           already_configured_id: activeDev.id,
-          requires_pin: activeDev.kind === 'fire_tv' && activeDev.capabilities?.requires_pairing_pin,
+          webos_config: activeDev.webos_config || null,
+          requires_pin:
+            (activeDev.kind === 'fire_tv' || activeDev.kind === 'lg_webos') &&
+            Boolean(activeDev.capabilities?.requires_pairing_pin),
           adb_port_open: activeDev.capabilities?.supports_adb_telemetry,
         });
         openModal(dialogSetup);
@@ -434,7 +739,8 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
 
   step2Form?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const kind = deviceKindInput?.value || 'roku_ecp';
+    cancelWebOsPairingAttempt();
+    const kind = normalizeKind(deviceKindInput?.value);
     const ip = ipInput?.value.trim() || '';
     const room = roomInput?.value.trim() || '';
     if (!ip || !room) {
@@ -470,6 +776,16 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
         cec_volume_enabled: cecVol,
         wall_power_confirmed: Boolean(wallPowerCheck?.checked),
       };
+    } else if (kind === 'lg_webos') {
+      payload.webos_config = {
+        client_key: pairedWebOsKey || null,
+        port: pairedWebOsPort || 3001,
+        use_ssl: pairedWebOsSsl !== false,
+        pairing_type: webOsMode === 'pin' ? 'pin' : 'prompt',
+      };
+      if (pairedWebOsSwVersion) {
+        payload.webos_config.sw_version = pairedWebOsSwVersion;
+      }
     }
 
     if (btnSave) btnSave.disabled = true;

@@ -1,19 +1,24 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::routing::post;
+use axum::response::Response;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::app_state::{AppState, DeviceRuntimeState};
 use crate::features::discovery::DeviceQuery;
-use crate::shared::domain::rca::{AppError, DiagnosticIncident};
+use crate::shared::domain::rca::{AppError, DiagnosticIncident, RootCauseCode};
 use crate::shared::domain::remote_keys::{encode_text_to_lit_keys, RemoteKey};
-use crate::shared::domain::tv_identity::{DeviceKind, PrivateIpv4};
+use crate::shared::domain::tv_identity::{DeviceKind, LgWebOsConfig, PrivateIpv4};
+use crate::shared::ports::WebOsPointerEvent;
 
 pub const KEY_HOLD_WATCHDOG_MS: u64 = 2500;
+const WEBOS_KEY_HOLD_REPEAT_MS: u64 = 110;
 const LIT_CHAR_DELAY_MS: u64 = 70;
 const SEARCH_OPEN_DELAY_MS: u64 = 750;
 const FIRETV_SEARCH_OPEN_DELAY_MS: u64 = 600;
@@ -23,6 +28,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/keypress/{key}", post(post_keypress))
         .route("/api/keydown/{key}", post(post_keydown))
         .route("/api/keyup/{key}", post(post_keyup))
+        .route("/api/pointer", post(post_pointer))
+        .route("/api/pointer/ws", get(get_pointer_ws))
         .route("/api/text", post(post_text))
         .route("/api/search", post(post_search))
 }
@@ -43,6 +50,13 @@ pub struct KeyDownResponse {
 #[derive(Debug, Deserialize)]
 pub struct TextRequest {
     pub text: String,
+    #[serde(default)]
+    pub replace: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PointerResponse {
+    pub ok: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,6 +105,8 @@ pub fn remote_key_to_adb_keycode(key: RemoteKey) -> Option<u32> {
         RemoteKey::Back => Some(4),
         RemoteKey::Info => Some(82),
         RemoteKey::Play => Some(85),
+        RemoteKey::Pause => Some(127),
+        RemoteKey::MediaPlay => Some(126),
         RemoteKey::Rev | RemoteKey::InstantReplay => Some(89),
         RemoteKey::Fwd => Some(90),
         RemoteKey::Backspace => Some(67),
@@ -104,7 +120,7 @@ pub fn remote_key_to_adb_keycode(key: RemoteKey) -> Option<u32> {
     }
 }
 
-/// Dispatches a single keypress to either Roku ECP or Fire TV (Lightning `:8080` / ADB `:5555`).
+/// Dispatches a single keypress to Roku ECP, Fire TV (Lightning `:8080` / ADB `:5555`), or LG webOS SSAP.
 pub async fn send_keypress_to_device(
     state: &AppState,
     dev: &DeviceRuntimeState,
@@ -118,9 +134,181 @@ pub async fn send_keypress_to_device(
     })?;
 
     match dev.kind {
-        DeviceKind::RokuEcp => state.ecp.keypress(ip, key.as_ecp_str()).await,
+        DeviceKind::RokuEcp => {
+            let ecp_key = match key {
+                RemoteKey::Pause | RemoteKey::MediaPlay => "Play",
+                _ => key.as_ecp_str(),
+            };
+            state.ecp.keypress(ip, ecp_key).await
+        }
         DeviceKind::FireTv => send_firetv_keypress(state, dev, ip, key).await,
+        DeviceKind::LgWebOs => send_webos_keypress(state, dev, ip, key).await,
     }
+}
+
+fn require_webos_cfg<'a>(
+    state: &AppState,
+    dev: &'a DeviceRuntimeState,
+) -> Result<&'a LgWebOsConfig, AppError> {
+    match dev.webos_config.as_ref() {
+        Some(cfg) if cfg.has_client_key() => Ok(cfg),
+        _ => {
+            let inc = DiagnosticIncident::webos_pairing_required(format!(
+                "La TV LG '{}' requiere vinculación (client-key) para enviar comandos.",
+                dev.id
+            ))
+            .with_device_room(dev.room.clone());
+            state.record_and_emit_rca(inc.clone());
+            Err(inc.into())
+        }
+    }
+}
+
+/// Maps a `RemoteKey` to an LG webOS Magic Remote pointer-socket button name when applicable.
+pub fn remote_key_to_webos_button(key: RemoteKey) -> Option<&'static str> {
+    match key {
+        RemoteKey::Up => Some("UP"),
+        RemoteKey::Down => Some("DOWN"),
+        RemoteKey::Left => Some("LEFT"),
+        RemoteKey::Right => Some("RIGHT"),
+        RemoteKey::Select => Some("ENTER"),
+        RemoteKey::Back => Some("BACK"),
+        RemoteKey::Home => Some("HOME"),
+        // Modern LG webOS (`getPointerInputSocket`) maps the Magic Remote gear / Quick Settings
+        // button to `MENU` (`QMENU` is ignored by modern webOS networkinput).
+        RemoteKey::Info => Some("MENU"),
+        RemoteKey::ChannelUp => Some("CHANNELUP"),
+        RemoteKey::ChannelDown => Some("CHANNELDOWN"),
+        RemoteKey::VolumeUp => Some("VOLUMEUP"),
+        RemoteKey::VolumeDown => Some("VOLUMEDOWN"),
+        RemoteKey::VolumeMute => Some("MUTE"),
+        RemoteKey::InstantReplay => Some("LEFT"),
+        _ => None,
+    }
+}
+
+fn webos_media_toggle_map() -> &'static StdMutex<HashMap<String, bool>> {
+    static MAP: OnceLock<StdMutex<HashMap<String, bool>>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+async fn dispatch_webos_media_dual(
+    state: &AppState,
+    ip: PrivateIpv4,
+    cfg: &LgWebOsConfig,
+    ssap_cmd: &str,
+    pointer_btn: &str,
+) -> Result<(), AppError> {
+    // Send BOTH the Magic Remote hardware button (required by YouTube/Netflix/Disney+ on webOS)
+    // AND the SSAP media.controls command (for native player/HDMI-CEC). Both are strictly discrete
+    // and idempotent (`PAUSE` never unpauses; `PLAY` never pauses).
+    let btn_res = state.webos.send_button(ip, cfg, pointer_btn).await;
+    let ssap_res = state.webos.media_command(ip, cfg, ssap_cmd).await;
+    match (btn_res, ssap_res) {
+        (Ok(()), _) | (_, Ok(())) => Ok(()),
+        (Err(e), Err(_)) => Err(e),
+    }
+}
+
+async fn send_webos_keypress(
+    state: &AppState,
+    dev: &DeviceRuntimeState,
+    ip: PrivateIpv4,
+    key: RemoteKey,
+) -> Result<(), AppError> {
+    let cfg = require_webos_cfg(state, dev)?;
+
+    let res = match key {
+        RemoteKey::Play => {
+            // Smart Play/Pause toggle for single `⏯` button / mini-bar / Spacebar:
+            // Starts by pausing (most common intent when video is playing), then alternates.
+            let should_pause = {
+                let mut map = webos_media_toggle_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let currently_paused = map.get(&dev.id).copied().unwrap_or(false);
+                let next_paused = !currently_paused;
+                map.insert(dev.id.clone(), next_paused);
+                next_paused
+            };
+            if should_pause {
+                dispatch_webos_media_dual(state, ip, cfg, "pause", "PAUSE").await
+            } else {
+                dispatch_webos_media_dual(state, ip, cfg, "play", "PLAY").await
+            }
+        }
+        RemoteKey::Pause => {
+            if let Ok(mut map) = webos_media_toggle_map().lock() {
+                map.insert(dev.id.clone(), true);
+            }
+            dispatch_webos_media_dual(state, ip, cfg, "pause", "PAUSE").await
+        }
+        RemoteKey::MediaPlay => {
+            if let Ok(mut map) = webos_media_toggle_map().lock() {
+                map.insert(dev.id.clone(), false);
+            }
+            dispatch_webos_media_dual(state, ip, cfg, "play", "PLAY").await
+        }
+        RemoteKey::Rev => dispatch_webos_media_dual(state, ip, cfg, "rewind", "REWIND").await,
+        RemoteKey::Fwd => {
+            dispatch_webos_media_dual(state, ip, cfg, "fastForward", "FASTFORWARD").await
+        }
+        RemoteKey::Backspace => state.webos.delete_characters(ip, cfg, 1).await,
+        RemoteKey::Enter => match state.webos.send_enter_key(ip, cfg).await {
+            Ok(()) => Ok(()),
+            Err(_) => state.webos.send_button(ip, cfg, "ENTER").await,
+        },
+        RemoteKey::Info => match state.webos.send_button(ip, cfg, "MENU").await {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.incident().code,
+                    RootCauseCode::WebOsPairingRequired
+                        | RootCauseCode::WebOsTlsHandshakeFailed
+                ) =>
+            {
+                Err(err)
+            }
+            Err(_) => {
+                state
+                    .webos
+                    .launch_app(ip, cfg, "com.palm.app.settings", None)
+                    .await
+            }
+        },
+        RemoteKey::Search => state
+            .webos
+            .launch_app(ip, cfg, "com.webos.app.unifiedsearch", None)
+            .await,
+        RemoteKey::PowerOff => state.webos.turn_off(ip, cfg).await,
+        RemoteKey::PowerOn => state.webos.turn_on_screen(ip, cfg).await,
+        RemoteKey::InputHDMI1 => state.webos.switch_input(ip, cfg, "HDMI_1").await,
+        RemoteKey::InputHDMI2 => state.webos.switch_input(ip, cfg, "HDMI_2").await,
+        RemoteKey::InputHDMI3 => state.webos.switch_input(ip, cfg, "HDMI_3").await,
+        RemoteKey::InputHDMI4 => state.webos.switch_input(ip, cfg, "HDMI_4").await,
+        RemoteKey::InputAV1 => state.webos.switch_input(ip, cfg, "AV_1").await,
+        RemoteKey::InputTuner => state
+            .webos
+            .launch_app(ip, cfg, "com.webos.app.livetv", None)
+            .await,
+        other => {
+            if let Some(btn) = remote_key_to_webos_button(other) {
+                state.webos.send_button(ip, cfg, btn).await
+            } else {
+                Err(DiagnosticIncident::feature_unsupported_for_device(
+                    other.as_ecp_str(),
+                    "LG webOS TV",
+                )
+                .with_device_room(dev.room.clone())
+                .into())
+            }
+        }
+    };
+
+    if let Err(ref err) = res {
+        state.record_and_emit_rca(err.incident().clone().with_device_room(dev.room.clone()));
+    }
+    res
 }
 
 async fn send_firetv_keypress(
@@ -178,7 +366,9 @@ async fn send_firetv_keypress(
     // Primary path: Lightning :8080
     if let Some(tok) = token {
         match key {
-            RemoteKey::Play => return state.firetv.media_play(ip, tok).await,
+            RemoteKey::Play | RemoteKey::Pause | RemoteKey::MediaPlay => {
+                return state.firetv.media_play(ip, tok).await
+            }
             RemoteKey::InstantReplay => {
                 return state.firetv.media_scan(ip, tok, "backward", 10, 1).await
             }
@@ -259,6 +449,10 @@ async fn send_keyup_to_device(
             }
             Ok(())
         }
+        DeviceKind::LgWebOs => {
+            // LG webOS key-hold is driven by the cancellable repeat task; cancelling the token stops it cleanly.
+            Ok(())
+        }
     }
 }
 
@@ -333,6 +527,9 @@ async fn post_keydown(
                 send_firetv_keypress(&state, &dev, ip, key).await?;
             }
         }
+        DeviceKind::LgWebOs => {
+            send_webos_keypress(&state, &dev, ip, key).await?;
+        }
     }
 
     let token = CancellationToken::new();
@@ -344,7 +541,28 @@ async fn post_keydown(
         hold.cancel_token = Some(token.clone());
     }
 
-    // Spawn 2.5s KeyHoldWatchdog (preserved for both Roku and Fire TV)
+    // For LG webOS, drive controlled 110ms repeat pulses bound to the same CancellationToken
+    if dev.kind == DeviceKind::LgWebOs {
+        let repeat_state = state.clone();
+        let repeat_dev = dev.clone();
+        let repeat_token = token.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(WEBOS_KEY_HOLD_REPEAT_MS));
+            interval.tick().await; // first tick is immediate; initial press already sent
+            loop {
+                tokio::select! {
+                    _ = repeat_token.cancelled() => break,
+                    _ = interval.tick() => {
+                        if send_webos_keypress(&repeat_state, &repeat_dev, ip, key).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Spawn 2.5s KeyHoldWatchdog (preserved for Roku, Fire TV, and LG webOS)
     let watchdog_state = state.clone();
     tokio::spawn(async move {
         tokio::select! {
@@ -353,9 +571,11 @@ async fn post_keydown(
                 let should_cut = {
                     let mut hold = watchdog_state.key_hold.lock().await;
                     if hold.held_key == Some(key) && hold.device_id.as_deref() == Some(held_dev_id.as_str()) {
+                        if let Some(tok) = hold.cancel_token.take() {
+                            tok.cancel();
+                        }
                         hold.held_key = None;
                         hold.device_id = None;
-                        hold.cancel_token = None;
                         true
                     } else {
                         false
@@ -408,6 +628,118 @@ async fn post_keyup(
         ok: true,
         key: key.as_ecp_str().to_string(),
     }))
+}
+
+fn clamp_pointer_event(event: WebOsPointerEvent) -> WebOsPointerEvent {
+    match event {
+        WebOsPointerEvent::Move { dx, dy, down } => WebOsPointerEvent::Move {
+            dx: dx.round().clamp(-127.0, 127.0),
+            dy: dy.round().clamp(-127.0, 127.0),
+            down,
+        },
+        WebOsPointerEvent::Scroll { dx, dy } => WebOsPointerEvent::Scroll {
+            dx: dx.round().clamp(-127.0, 127.0),
+            dy: dy.round().clamp(-127.0, 127.0),
+        },
+        WebOsPointerEvent::Click => WebOsPointerEvent::Click,
+        WebOsPointerEvent::Button { name } => WebOsPointerEvent::Button { name },
+    }
+}
+
+fn validate_webos_pointer_device(
+    state: &AppState,
+    dev: &DeviceRuntimeState,
+) -> Result<(PrivateIpv4, LgWebOsConfig), AppError> {
+    if dev.kind != DeviceKind::LgWebOs {
+        let label = match dev.kind {
+            DeviceKind::RokuEcp => "Roku TV",
+            DeviceKind::FireTv => "Fire TV Stick",
+            DeviceKind::LgWebOs => "LG webOS TV",
+        };
+        let inc = DiagnosticIncident::feature_unsupported_for_device(
+            "Cursor Magic Remote (puntero)",
+            label,
+        )
+        .with_device_room(dev.room.clone());
+        state.record_and_emit_rca(inc.clone());
+        return Err(inc.into());
+    }
+    let ip = dev.ip.ok_or_else(|| {
+        AppError::from(DiagnosticIncident::device_not_found(format!(
+            "El dispositivo '{}' no tiene IP configurada.",
+            dev.id
+        )))
+    })?;
+    let cfg = require_webos_cfg(state, dev)?.clone();
+    Ok((ip, cfg))
+}
+
+async fn post_pointer(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DeviceQuery>,
+    Json(event): Json<WebOsPointerEvent>,
+) -> Result<Json<PointerResponse>, AppError> {
+    let dev = state.resolve_device(query.device_id.as_deref()).await?;
+    let (ip, cfg) = validate_webos_pointer_device(&state, &dev)?;
+    let clamped = clamp_pointer_event(event);
+    if let Err(err) = state.webos.send_pointer(ip, &cfg, clamped).await {
+        state.record_and_emit_rca(err.incident().clone().with_device_room(dev.room.clone()));
+        return Err(err);
+    }
+    state.notify_user_activity();
+    Ok(Json(PointerResponse { ok: true }))
+}
+
+async fn get_pointer_ws(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DeviceQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, AppError> {
+    let dev = state.resolve_device(query.device_id.as_deref()).await?;
+    let (ip, cfg) = validate_webos_pointer_device(&state, &dev)?;
+    let ws_state = state.clone();
+    let room = dev.room.clone();
+    Ok(ws.on_upgrade(move |socket| handle_pointer_ws(socket, ws_state, ip, cfg, room)))
+}
+
+async fn handle_pointer_ws(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    ip: PrivateIpv4,
+    cfg: LgWebOsConfig,
+    room: Option<String>,
+) {
+    while let Some(msg_res) = socket.recv().await {
+        match msg_res {
+            Ok(Message::Text(text)) => {
+                if let Ok(evt) = serde_json::from_str::<WebOsPointerEvent>(text.as_str()) {
+                    let clamped = clamp_pointer_event(evt);
+                    if let Err(err) = state.webos.send_pointer(ip, &cfg, clamped).await {
+                        tracing::debug!(%ip, "Pointer WS send error: {:?}", err);
+                        state.record_and_emit_rca(
+                            err.incident().clone().with_device_room(room.clone()),
+                        );
+                        let _ = socket
+                            .send(Message::Text(
+                                serde_json::json!({
+                                    "ok": false,
+                                    "code": err.incident().code,
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                }
+            }
+            Ok(Message::Ping(payload)) => {
+                let _ = socket.send(Message::Pong(payload)).await;
+            }
+            Ok(Message::Close(_)) | Err(_) => break,
+            _ => {}
+        }
+    }
+    state.notify_user_activity();
 }
 
 async fn post_text(
@@ -467,6 +799,21 @@ async fn post_text(
                 return Err(inc.into());
             }
 
+            state.notify_user_activity();
+            Ok(Json(TextResponse {
+                ok: true,
+                chars_sent: char_count,
+            }))
+        }
+        DeviceKind::LgWebOs => {
+            let cfg = require_webos_cfg(&state, &dev)?;
+            let char_count = req.text.chars().count();
+            if let Err(err) = state.webos.insert_text(ip, cfg, &req.text, req.replace).await {
+                state.record_and_emit_rca(
+                    err.incident().clone().with_device_room(dev.room.clone()),
+                );
+                return Err(err);
+            }
             state.notify_user_activity();
             Ok(Json(TextResponse {
                 ok: true,
@@ -545,6 +892,16 @@ async fn post_search(
             } else if let Some(tok) = token {
                 state.firetv.send_keyboard_text(ip, tok, &search_query).await?;
             }
+        }
+        DeviceKind::LgWebOs => {
+            let cfg = require_webos_cfg(&state, &dev)?;
+            if let Err(err) = state.webos.insert_text(ip, cfg, &search_query, true).await {
+                state.record_and_emit_rca(
+                    err.incident().clone().with_device_room(dev.room.clone()),
+                );
+                return Err(err);
+            }
+            let _ = state.webos.send_enter_key(ip, cfg).await;
         }
     }
 

@@ -1,5 +1,5 @@
 import { WebProxyTransport } from './shared/transport/WebProxyTransport.js';
-import { Store, haptic, showToast } from './shared/store.js';
+import { Store, haptic, showToast, formatActiveChannel } from './shared/store.js';
 import { initDialogs, openModal } from './shared/dialog.js';
 import { initRemoteFeature } from './features/remote/index.js';
 import { initAudioFeature } from './features/audio/index.js';
@@ -31,6 +31,12 @@ const BANNER_RCA_CODES = new Set([
   'FIRETV_REQUEST_FAILED',
   'FIRETV_VOLUME_UNSUPPORTED',
   'FIRETV_VEGA_OS_UNSUPPORTED',
+  'WEBOS_PAIRING_REQUIRED',
+  'WEBOS_PAIRING_REJECTED',
+  'WEBOS_PIN_INVALID',
+  'WEBOS_MOBILE_TV_ON_DISABLED',
+  'WEBOS_TLS_HANDSHAKE_FAILED',
+  'WEBOS_WS_DISCONNECTED',
   'FEATURE_UNSUPPORTED_FOR_DEVICE',
 ]);
 
@@ -207,9 +213,15 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
       main.append(dot, textWrap);
 
       const badge = document.createElement('span');
+      const isWebOs = dev.kind === 'lg_webos';
       const isFireTv = dev.kind === 'fire_tv';
-      badge.className = `device-switcher__kind-badge ${isFireTv ? 'device-switcher__kind-badge--firetv' : 'device-switcher__kind-badge--roku'}`;
-      badge.textContent = isFireTv ? 'Fire TV' : 'Roku';
+      const badgeMod = isWebOs
+        ? 'device-switcher__kind-badge--webos'
+        : isFireTv
+          ? 'device-switcher__kind-badge--firetv'
+          : 'device-switcher__kind-badge--roku';
+      badge.className = `device-switcher__kind-badge ${badgeMod}`;
+      badge.textContent = isWebOs ? 'LG webOS' : isFireTv ? 'Fire TV' : 'Roku';
 
       btn.append(main, badge);
       btn.addEventListener('click', async () => {
@@ -239,6 +251,7 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
       quickBar.replaceChildren();
       for (const dev of devices) {
         const isActive = dev.id === active_device_id;
+        const isWebOs = dev.kind === 'lg_webos';
         const isFireTv = dev.kind === 'fire_tv';
         const pill = document.createElement('button');
         pill.type = 'button';
@@ -258,8 +271,13 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
         label.textContent = dev.room || dev.friendly_name || dev.id;
 
         const tag = document.createElement('span');
-        tag.className = `quick-device-pill__tag ${isFireTv ? 'quick-device-pill__tag--firetv' : 'quick-device-pill__tag--roku'}`;
-        tag.textContent = isFireTv ? 'Fire TV' : 'Roku';
+        const tagMod = isWebOs
+          ? 'quick-device-pill__tag--webos'
+          : isFireTv
+            ? 'quick-device-pill__tag--firetv'
+            : 'quick-device-pill__tag--roku';
+        tag.className = `quick-device-pill__tag ${tagMod}`;
+        tag.textContent = isWebOs ? 'LG webOS' : isFireTv ? 'Fire TV' : 'Roku';
 
         pill.append(dot, label, tag);
         pill.addEventListener('click', async () => {
@@ -285,7 +303,7 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
       addPill.type = 'button';
       addPill.className = 'quick-device-pill quick-device-pill--add';
       addPill.textContent = '＋ TV';
-      addPill.title = 'Vincular otra TV o Fire TV Stick';
+      addPill.title = 'Vincular otra TV (Roku, Fire TV o LG webOS)';
       addPill.addEventListener('click', () => {
         haptic(10);
         onAddTv?.();
@@ -303,8 +321,17 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
     const { tv, sseConnected } = store.getState();
     const caps = tv.capabilities || {};
     const isCecPower = Boolean(caps.supports_hdmi_cec_power);
-    const isFireTvTheme = tv.device_kind === 'fire_tv' || isCecPower;
-    document.documentElement.dataset.deviceTheme = isFireTvTheme ? 'firetv' : 'roku';
+    const isWebOs = tv.device_kind === 'lg_webos';
+    const isFireTvTheme = !isWebOs && (tv.device_kind === 'fire_tv' || isCecPower);
+    const theme = isWebOs ? 'webos' : isFireTvTheme ? 'firetv' : 'roku';
+    document.documentElement.dataset.deviceTheme = theme;
+
+    const btnPlayPause = document.getElementById('btn-media-playpause');
+    const btnPlayOnly = document.getElementById('btn-media-play-only');
+    const btnPauseOnly = document.getElementById('btn-media-pause-only');
+    if (btnPlayPause) btnPlayPause.hidden = isWebOs;
+    if (btnPlayOnly) btnPlayOnly.hidden = !isWebOs;
+    if (btnPauseOnly) btnPauseOnly.hidden = !isWebOs;
     const on = isTvOn();
 
     let dotState = 'connecting';
@@ -323,6 +350,8 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
       if (on) {
         const rtt = typeof tv.rtt_ms === 'number' ? ` · ${tv.rtt_ms} ms` : '';
         tvSubtitleEl.textContent = `${tv.tv_ip || 'LAN'} · Encendida${rtt}`;
+      } else if (tv.online && tv.power_mode === 'Headless') {
+        tvSubtitleEl.textContent = `${tv.tv_ip || 'LAN'} · Solo Audio (Pantalla apagada)`;
       } else if (tv.online) {
         tvSubtitleEl.textContent = `${tv.tv_ip || 'LAN'} · En reposo (${tv.power_mode})`;
       } else {
@@ -340,22 +369,31 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
       dialogPowerTitle.textContent = `¿Apagar ${tv.tv_name || 'la TV'}?`;
     }
     if (dialogPowerDesc) {
-      dialogPowerDesc.textContent = isCecPower
-        ? 'Se enviará reposo por red + HDMI-CEC Standby. Algunas TVs antiguas pueden mostrar "Sin señal" hasta su auto-apagado.'
-        : 'Se enviará el comando discreto PowerOff para poner el televisor en reposo.';
+      dialogPowerDesc.textContent = isWebOs
+        ? 'Se enviará el comando discreto turnOff (SSAP) para apagar tu TV LG webOS.'
+        : isCecPower
+          ? 'Se enviará reposo por red + HDMI-CEC Standby. Algunas TVs antiguas pueden mostrar "Sin señal" hasta su auto-apagado.'
+          : 'Se enviará el comando discreto PowerOff para poner el televisor en reposo.';
     }
 
     // Now Playing bar
-    const defaultHomeLabel = isCecPower ? 'Fire TV Home' : 'Roku Home';
+    const defaultHomeLabel = isWebOs
+      ? 'LG webOS Home'
+      : isFireTvTheme
+        ? 'Fire TV Home'
+        : 'Roku Home';
     const appName = tv.active_app?.name || (on ? defaultHomeLabel : 'TV en reposo');
     if (npAppName) npAppName.textContent = appName;
     if (npMeta) {
-      if (tv.active_channel) {
-        npMeta.textContent = `Antena ATSC · Canal ${tv.active_channel}`;
+      const chLabel = formatActiveChannel(tv.active_channel);
+      if (chLabel) {
+        npMeta.textContent = `TV Abierta · Canal ${chLabel}`;
       } else if (on) {
         npMeta.textContent = tv.active_app?.is_home
           ? 'Pantalla de inicio'
           : `Activo en ${tv.tv_name || 'TV'}`;
+      } else if (tv.online && tv.power_mode === 'Headless') {
+        npMeta.textContent = 'Modo Solo Audio activo · Pulsa Encender para activar pantalla';
       } else {
         npMeta.textContent = isCecPower
           ? 'Pulsa Encender para despertar por HDMI-CEC'
@@ -396,8 +434,15 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
       const res = await transport.setPower('off');
       if (res) {
         store.patchTv({ power_mode: res.power_mode || 'DisplayOff' });
-        const isCecPower = Boolean(store.getState().tv.capabilities?.supports_hdmi_cec_power);
-        showToast(isCecPower ? 'Comando Sleep / HDMI-CEC enviado' : 'Comando PowerOff enviado');
+        const { device_kind, capabilities } = store.getState().tv;
+        const isCecPower = Boolean(capabilities?.supports_hdmi_cec_power);
+        showToast(
+          device_kind === 'lg_webos'
+            ? 'Comando turnOff enviado a TV LG'
+            : isCecPower
+              ? 'Comando Sleep / HDMI-CEC enviado'
+              : 'Comando PowerOff enviado'
+        );
       }
     } catch (err) {
       onRcaError(err);

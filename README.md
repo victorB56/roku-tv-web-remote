@@ -1,19 +1,21 @@
 # Multi-TV Web Remote Hub (`roku-web`)
 
-Control remoto web **ultraligero, instantáneo y 100% local** para **Roku TV** y **Amazon Fire TV Stick** en tu red Wi-Fi, construido en **Rust (`axum 0.8` + `tokio`)** bajo **Vertical Slice Architecture (VSA)** y **RCA (*Rust Clean Architecture* + *Root Cause Analysis*)**, con interfaz **Dark OLED PWA** adaptativa (*Mobile-First* + *Cockpit* de escritorio).
+Control remoto web **ultraligero, instantáneo y 100% local** para **Roku TV**, **Amazon Fire TV Stick** y **LG webOS TV** en tu red Wi-Fi, construido en **Rust (`axum 0.8` + `tokio`)** bajo **Vertical Slice Architecture (VSA)** y **RCA (*Rust Clean Architecture* + *Root Cause Analysis*)**, con interfaz **Dark OLED PWA** adaptativa (*Mobile-First* + *Cockpit* de escritorio).
 
 ---
 
 ## Características Principales
 
-- **Hub Multi-TV (Roku TV + Amazon Fire TV Stick):**
+- **Hub Multi-TV (Roku TV + Amazon Fire TV Stick + LG webOS TV):**
   - Controla varias televisiones y Fire TV Sticks por habitación desde una sola app web.
-  - **Tema de color adaptativo:** la interfaz cambia automáticamente a **Morado** en Roku TV y **Naranja/Ámbar** en Fire TV Stick.
-  - **Barra de cambio rápido en 1 toque:** alterna entre habitaciones (`Recámara · Roku`, `Sala · Fire TV`, `＋ TV`) al instante sin abrir menús.
+  - **Tema de color adaptativo:** la interfaz cambia automáticamente a **Morado** en Roku TV, **Naranja/Ámbar** en Fire TV Stick y **Crimson/Magenta** en LG webOS TV.
+  - **Barra de cambio rápido en 1 toque:** alterna entre habitaciones (`Recámara · Roku`, `Sala · Fire TV`, `LG webOS`, `＋ TV`) al instante sin abrir menús.
 - **Asistente de Configuración Inicial en 3 Pasos (`＋ TV` / `⚙`):**
-  - **Paso 1 (`Elegir TV`):** escaneo automático de tu Wi-Fi (**SSDP `:1900` + ARP + ECP `:8060` + DIAL `:8009`**) con tarjetas listas para tocar; la IP manual queda oculta en un desplegable.
-  - **Paso 2 (`Habitación` y PIN):** 6 botones grandes de habitación (*Sala*, *Recámara*, *Cuarto de estar*, *Recámara principal*, *Comedor*, *Estudio*) o nombre libre. En **Fire TV Stick**, el PIN de 4 dígitos aparece automáticamente en la TV y se verifica al teclear el cuarto dígito. IP, MAC y ADB se ocultan en *Opciones avanzadas*.
+  - **Paso 1 (`Elegir TV`):** escaneo automático de tu Wi-Fi (**SSDP `:1900` + ARP + ECP `:8060` + DIAL `:8009` + SSAP `:3001`/`:3000`**) con tarjetas listas para tocar; la IP manual queda oculta en un desplegable.
+  - **Paso 2 (`Habitación` y Vinculación):** 6 botones grandes de habitación (*Sala*, *Recámara*, *Cuarto de estar*, *Recámara principal*, *Comedor*, *Estudio*) o nombre libre. En **Fire TV Stick**, el PIN de 4 dígitos se muestra y verifica al 4.º dígito; en **LG webOS**, vincula en 1 toque aceptando en pantalla (`PROMPT`) o con PIN de 8 dígitos y auto-resuelve la MAC por ARP.
   - **Paso 3 (`¡Listo!`):** confirmación directa con acceso a **`＋ Agregar otra TV`** o **`🎮 Ir a mi control`**.
+- **Soporte Nativo LG webOS TV (`SSAP WSS :3001` / `WS :3000` + Magic Remote):**
+  - Adaptador WebSocket puro en Rust (`tokio-tungstenite`) sin firmas heredadas bloqueadas, suscripciones push 0-polling (`getVolume`, `getForegroundAppInfo`, `getPowerState`, `getCurrentChannel`), salto atómico de volumen `0–100%`, entradas HDMI, canales Live TV, proxy de íconos locales (`/api/icons/webos_*`), teclado IME Unicode, botones discretos **`▶` / `⏸`**, modo **`🌙 Solo Audio`** (`turnOffScreen`) y **Trackpad Dual con Cursor Air-Mouse Magic Remote a 60 Hz (`/api/pointer/ws`)**.
 - **Soporte Nativo Fire TV Stick (`Lightning :8009/:8080` + ADB Puro en Rust `:5555`):**
   - Descubrimiento DIAL (`:8009`), vinculación segura por PIN en pantalla (`HTTPS :8080`), lista de apps con íconos locales (`appsV2` / `tvIconArt`), navegación D-Pad, búsqueda y teclado.
   - **ADB opcional 100% en Rust (`TCP :5555` con llave RSA-2048 local):** sin instalar `adb` externo; permite telemetría en vivo y control de volumen en barras de sonido HDMI-CEC o bocinas Bluetooth.
@@ -58,7 +60,7 @@ flowchart TB
     subgraph Core["Núcleo RCA en src/shared/"]
         Ports["Ports (Traits async: EcpGateway, LanDiscoveryPort, WolPort, StoragePort, DiagnosticsPort)"]
         Domain["Domain puro (RFC-1918 Guard, RemoteKey, VolumePlan, HomeScreenGuard, RootCauseCode)"]
-        Infra["Infra (Roku ECP + Fire TV Lightning/ADB puro Rust, SSDP/DIAL/WoL, FileStorage atómico)"]
+        Infra["Infra (Roku ECP + Fire TV Lightning/ADB + LG webOS SSAP puro Rust, SSDP/DIAL/WoL, FileStorage)"]
         Ports --> Domain
         Infra -.-> Ports
     end
@@ -76,7 +78,7 @@ flowchart TB
 │   ├── shared/
 │   │   ├── domain/            # Lógica pura de dominio y taxonomía RCA
 │   │   ├── ports/             # Traits desacoplados
-│   │   └── infra/             # Adaptadores Roku ECP, Fire TV Lightning/ADB, SSDP/DIAL/ARP, WoL, disco y RCA
+│   │   └── infra/             # Adaptadores Roku ECP, Fire TV Lightning/ADB, LG webOS SSAP, SSDP/ARP, WoL y RCA
 │   └── features/              # 8 rebanadas verticales autónomas (axum 0.8)
 └── www/                       # Frontend Vanilla ES2022 Modules + PWA (manifest + sw.js + PNG icons)
 ```
@@ -96,6 +98,11 @@ Para que el control completo (incluyendo volumen y teclas remotas) funcione sin 
 1. Asegúrate de estar en la misma red Wi-Fi (el emparejamiento usa el PIN de 4 dígitos en pantalla, sin cuentas ni APIs externas).
 2. **Consejo de encendido:** conecta el Fire TV Stick al **enchufe de pared** (no al USB de la TV) para poder despertarlo por red.
 3. *(Opcional — solo si quieres volumen por Bluetooth/HDMI-CEC o telemetría ADB)*: activa **Configuración → Mi Fire TV → Opciones para desarrolladores → Depuración ADB** y acepta la huella RSA en pantalla la primera vez.
+
+### LG webOS TV
+1. Verifica que **LG Connect Apps** esté encendido (`Configuración → General → Dispositivos externos → LG Connect Apps`, o en `Conexión` en webOS 4.5–6).
+2. *(Para encender la TV desde la app cuando esté apagada)*: activa **Encendido de TV con móvil → Encender mediante Wi-Fi** (y si usas webOS 22–26 y no despierta, desactiva **Inicio rápido+** en `General → Sistema → Ajustes adicionales`).
+3. En la primera vinculación, pulsa **Aceptar** en el aviso de tu TV LG (o elige modo **PIN de 8 dígitos**); el servidor guarda el `client-key` y resuelve la MAC automáticamente.
 
 ---
 

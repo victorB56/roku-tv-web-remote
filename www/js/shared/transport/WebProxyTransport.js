@@ -10,7 +10,7 @@ export class WebProxyTransport extends RokuTransport {
     this.baseUrl = baseUrl.replace(/\/$/, '');
   }
 
-  async #request(method, path, body = undefined) {
+  async #request(method, path, body = undefined, { timeoutMs = 0, signal = undefined } = {}) {
     const options = {
       method,
       headers: { Accept: 'application/json' },
@@ -21,10 +21,29 @@ export class WebProxyTransport extends RokuTransport {
       options.body = JSON.stringify(body);
     }
 
+    let timeoutId = null;
+    let controller = null;
+    if (signal) {
+      options.signal = signal;
+    } else if (timeoutMs > 0 && typeof AbortController !== 'undefined') {
+      controller = new AbortController();
+      options.signal = controller.signal;
+      timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+    }
+
     let response;
     try {
       response = await fetch(`${this.baseUrl}${path}`, options);
     } catch (networkErr) {
+      if (networkErr?.name === 'AbortError') {
+        throw new RcaError({
+          code: 'REQUEST_TIMEOUT',
+          layer: 'Network',
+          root_cause: 'Tiempo de espera agotado esperando respuesta de la TV.',
+          evidence: `${method} ${path} abortado tras ${timeoutMs || 'cancelación'} ms`,
+          remediation: 'Verifica que la TV esté encendida y pulsa Aceptar en pantalla cuando aparezca el aviso.',
+        }, 408);
+      }
       throw new RcaError({
         code: 'PROXY_UNREACHABLE',
         layer: 'Network',
@@ -32,6 +51,10 @@ export class WebProxyTransport extends RokuTransport {
         evidence: String(networkErr?.message || networkErr),
         remediation: 'Verifica que el servidor Rust esté encendido y que estés en el mismo Wi-Fi.',
       }, 0);
+    } finally {
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+      }
     }
 
     const contentType = response.headers.get('content-type') || '';
@@ -106,12 +129,53 @@ export class WebProxyTransport extends RokuTransport {
     return this.#request('POST', '/api/devices/firetv/adb/connect', payload);
   }
 
+  startWebOsPairing(ip, pairingType = 'prompt', deviceId = null, { signal = undefined } = {}) {
+    const payload = { ip, pairing_type: pairingType };
+    if (deviceId) payload.device_id = deviceId;
+
+    // 50s AbortController timeout for 'prompt' mode since the user has up to 45s to press Accept on the LG TV
+    const timeoutMs = pairingType === 'prompt' ? 50000 : 15000;
+    if (typeof AbortController === 'undefined') {
+      return this.#request('POST', '/api/devices/webos/pair/start', payload, { timeoutMs });
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) {
+        window.clearTimeout(timer);
+        controller.abort();
+      } else {
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    return this.#request('POST', '/api/devices/webos/pair/start', payload, {
+      signal: controller.signal,
+      timeoutMs,
+    }).finally(() => {
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', onExternalAbort);
+    });
+  }
+
+  verifyWebOsPin(ip, pin, deviceId = null) {
+    const payload = { ip, pin };
+    if (deviceId) payload.device_id = deviceId;
+    return this.#request('POST', '/api/devices/webos/pair/pin', payload);
+  }
+
   // 2. Power
   setPower(action) {
     return this.#request('POST', '/api/power', { action });
   }
 
-  // 3. Remote Input
+  setScreenPower(action) {
+    return this.#request('POST', '/api/power/screen', { action });
+  }
+
+  // 3. Remote Input & Magic Remote Pointer
   keypress(key) {
     return this.#request('POST', `/api/keypress/${encodeURIComponent(key)}`);
   }
@@ -122,6 +186,136 @@ export class WebProxyTransport extends RokuTransport {
 
   keyup(key) {
     return this.#request('POST', `/api/keyup/${encodeURIComponent(key)}`);
+  }
+
+  sendPointerEvent(evt) {
+    return this.#request('POST', '/api/pointer', evt);
+  }
+
+  /**
+   * Opens a low-latency WebSocket channel to `ws(s)://${location.host}/api/pointer/ws`
+   * for 60Hz LG Magic Remote cursor movement, click, and wheel scroll, with automatic
+   * idle auto-close, lazy reconnect, and transparent REST `POST /api/pointer` fallback.
+   */
+  openPointerSocket({ idleTimeoutMs = 45000, onOpen = null, onClose = null, onError = null } = {}) {
+    let ws = null;
+    let closedByCaller = false;
+    let idleTimer = null;
+    let lastConnectAttemptMs = 0;
+    let moveFallbackInFlight = false;
+
+    const resolveWsUrl = () => {
+      if (this.baseUrl && /^https?:\/\//i.test(this.baseUrl)) {
+        return `${this.baseUrl.replace(/^http/i, 'ws')}/api/pointer/ws`;
+      }
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${proto}//${window.location.host}/api/pointer/ws`;
+    };
+
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        window.clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    const bumpIdleTimer = () => {
+      clearIdleTimer();
+      if (idleTimeoutMs > 0) {
+        idleTimer = window.setTimeout(() => {
+          if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+            ws.close(1000, 'idle');
+          }
+          ws = null;
+        }, idleTimeoutMs);
+      }
+    };
+
+    const connect = () => {
+      if (closedByCaller || typeof WebSocket === 'undefined') return null;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        return ws;
+      }
+      const now = Date.now();
+      if (now - lastConnectAttemptMs < 1200) {
+        return ws;
+      }
+      lastConnectAttemptMs = now;
+
+      try {
+        const socket = new WebSocket(resolveWsUrl());
+        ws = socket;
+        socket.onopen = () => {
+          bumpIdleTimer();
+          onOpen?.();
+        };
+        socket.onclose = () => {
+          if (ws === socket) {
+            ws = null;
+          }
+          clearIdleTimer();
+          onClose?.();
+        };
+        socket.onerror = (err) => {
+          onError?.(err);
+        };
+      } catch (err) {
+        ws = null;
+        onError?.(err);
+      }
+      return ws;
+    };
+
+    // Initiate initial connection on creation
+    connect();
+
+    return {
+      isConnected() {
+        return Boolean(ws && ws.readyState === WebSocket.OPEN);
+      },
+      connect,
+      send: (evt) => {
+        if (closedByCaller || !evt) return Promise.resolve(false);
+        bumpIdleTimer();
+
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+          connect();
+        }
+
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify(evt));
+            return Promise.resolve(true);
+          } catch {
+            // Fall through to REST fallback
+          }
+        }
+
+        // Transparent REST fallback while socket is connecting or unavailable
+        if (evt.kind === 'move') {
+          if (moveFallbackInFlight) return Promise.resolve(false);
+          moveFallbackInFlight = true;
+          return this.sendPointerEvent(evt)
+            .then(() => true)
+            .finally(() => {
+              moveFallbackInFlight = false;
+            });
+        }
+        return this.sendPointerEvent(evt).then(() => true);
+      },
+      close() {
+        closedByCaller = true;
+        clearIdleTimer();
+        if (ws) {
+          try {
+            ws.close(1000, 'client_closed');
+          } catch {
+            // Ignore close errors
+          }
+          ws = null;
+        }
+      },
+    };
   }
 
   sendText(text) {

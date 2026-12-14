@@ -16,9 +16,11 @@ use crate::shared::infra::file_storage::FileStorage;
 use crate::shared::infra::firetv_lightning::FireTvLightningGateway;
 use crate::shared::infra::lan_network::SystemLanDiscovery;
 use crate::shared::infra::rca_recorder::RcaRecorder;
+use crate::shared::infra::webos_ssap::LgWebOsSsapAdapter;
 use crate::shared::infra::wol_socket::UdpWolSender;
 use crate::shared::ports::{
-    DiagnosticsPort, EcpGateway, FireTvGateway, LanDiscoveryPort, StoragePort, WolPort,
+    DiagnosticsPort, EcpGateway, FireTvGateway, LanDiscoveryPort, StoragePort, WebOsGateway,
+    WolPort,
 };
 
 #[tokio::main]
@@ -52,15 +54,23 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let webos: Arc<dyn WebOsGateway> = match LgWebOsSsapAdapter::new() {
+        Ok(gw) => Arc::new(gw),
+        Err(err) => {
+            tracing::error!("No se pudo inicializar LgWebOsSsapAdapter: {:?}", err);
+            return ExitCode::FAILURE;
+        }
+    };
     let lan: Arc<dyn LanDiscoveryPort> = Arc::new(SystemLanDiscovery::new());
     let wol: Arc<dyn WolPort> = Arc::new(UdpWolSender::new());
     let storage: Arc<dyn StoragePort> = Arc::new(FileStorage::new(config.data_dir.clone()));
     let diagnostics: Arc<dyn DiagnosticsPort> = Arc::new(RcaRecorder::new());
 
-    let state = AppState::new(
+    let state = AppState::with_gateways(
         config.clone(),
         ecp,
         firetv,
+        webos,
         lan.clone(),
         wol,
         storage.clone(),
@@ -100,7 +110,7 @@ async fn main() -> ExitCode {
 
     let lan_ip = lan.detect_local_lan_ip().await;
     tracing::info!("==================================================");
-    tracing::info!("  Multi-TV Web Hub (roku-web: Roku + Fire TV)");
+    tracing::info!("  Multi-TV Web Hub (roku-web: Roku + Fire TV + LG webOS)");
     tracing::info!("  Local : http://127.0.0.1:{}", config.port);
     if let Some(ip) = lan_ip {
         tracing::info!("  LAN   : http://{}:{}", ip, config.port);

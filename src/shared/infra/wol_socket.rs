@@ -42,8 +42,11 @@ impl WolPort for UdpWolSender {
                 e.to_string(),
             ))
         })?;
+        let local_bind_ip = detect_wol_interface_ip(subnet_broadcast).await;
+        let bind_ip = local_bind_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
         socket
-            .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())
+            .bind(&SocketAddrV4::new(bind_ip, 0).into())
+            .or_else(|_| socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into()))
             .map_err(|e| {
                 AppError::from(DiagnosticIncident::ecp_request_failed(
                     "wol_bind",
@@ -87,5 +90,26 @@ impl WolPort for UdpWolSender {
         }
 
         Ok(())
+    }
+}
+
+/// Detects the local IPv4 address of the NIC facing the target LAN subnet so Windows/Linux
+/// hosts with virtual adapters (Docker, WSL, Hyper-V, VPN) transmit WoL broadcasts on the
+/// physical Wi-Fi/Ethernet interface instead of an arbitrary default interface.
+async fn detect_wol_interface_ip(subnet_broadcast: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    let probe_ip = match subnet_broadcast {
+        Some(bcast) if bcast != Ipv4Addr::BROADCAST => {
+            let [a, b, c, _] = bcast.octets();
+            Ipv4Addr::new(a, b, c, 1)
+        }
+        _ => Ipv4Addr::new(192, 168, 1, 1),
+    };
+    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    sock.connect(SocketAddr::V4(SocketAddrV4::new(probe_ip, 9)))
+        .await
+        .ok()?;
+    match sock.local_addr().ok()? {
+        SocketAddr::V4(v4) if !v4.ip().is_loopback() && !v4.ip().is_unspecified() => Some(*v4.ip()),
+        _ => None,
     }
 }

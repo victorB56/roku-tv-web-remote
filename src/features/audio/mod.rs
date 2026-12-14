@@ -10,10 +10,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app_state::{AppState, DeviceRuntimeState};
 use crate::features::discovery::DeviceQuery;
-use crate::shared::domain::audio_plan::{VolumePlan, DEFAULT_VOLUME_STEP_DELAY_MS};
+use crate::shared::domain::audio_plan::{AudioState, VolumePlan, DEFAULT_VOLUME_STEP_DELAY_MS};
 use crate::shared::domain::rca::{AppError, DiagnosticIncident, RootCauseCode};
 use crate::shared::domain::remote_keys::RemoteKey;
-use crate::shared::domain::tv_identity::{DeviceKind, PrivateIpv4, VolumeCapability};
+use crate::shared::domain::tv_identity::{
+    DeviceKind, LgWebOsConfig, PrivateIpv4, VolumeCapability,
+};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -96,6 +98,79 @@ async fn get_audio(
             muted: false,
             available: false,
             mode,
+        }));
+    }
+
+    if dev.kind == DeviceKind::LgWebOs {
+        let Some(ip) = dev.ip else {
+            return Ok(Json(AudioResponse {
+                volume: 0,
+                muted: false,
+                available: false,
+                mode: "absolute".to_string(),
+            }));
+        };
+        if let Some(snap) = state
+            .webos
+            .get_telemetry_snapshot(ip)
+            .await
+            .and_then(|s| s.volume)
+        {
+            let audio = AudioState {
+                volume: snap.volume,
+                muted: snap.muted,
+                audio_device_name: snap.sound_output,
+                global_muted: Some(snap.muted),
+            };
+            {
+                let mut reg = state.registry.write().await;
+                if let Some(d) = reg.get_mut(&dev.id) {
+                    d.audio = Some(audio.clone());
+                }
+            }
+            return Ok(Json(AudioResponse {
+                volume: audio.volume,
+                muted: audio.muted,
+                available: true,
+                mode: "absolute".to_string(),
+            }));
+        }
+        if let Some(cfg) = dev.webos_config.as_ref().filter(|c| c.has_client_key()) {
+            if let Ok(snap) = state.webos.get_volume(ip, cfg).await {
+                let audio = AudioState {
+                    volume: snap.volume,
+                    muted: snap.muted,
+                    audio_device_name: snap.sound_output,
+                    global_muted: Some(snap.muted),
+                };
+                {
+                    let mut reg = state.registry.write().await;
+                    if let Some(d) = reg.get_mut(&dev.id) {
+                        d.audio = Some(audio.clone());
+                    }
+                }
+                emit_audio_sse(&state, audio.volume, audio.muted, true, "absolute");
+                return Ok(Json(AudioResponse {
+                    volume: audio.volume,
+                    muted: audio.muted,
+                    available: true,
+                    mode: "absolute".to_string(),
+                }));
+            }
+        }
+        if let Some(a) = dev.audio {
+            return Ok(Json(AudioResponse {
+                volume: a.volume,
+                muted: a.muted,
+                available: true,
+                mode: "absolute".to_string(),
+            }));
+        }
+        return Ok(Json(AudioResponse {
+            volume: 0,
+            muted: false,
+            available: false,
+            mode: "absolute".to_string(),
         }));
     }
 
@@ -198,6 +273,42 @@ async fn post_volume_step(
         }));
     }
 
+    if dev.kind == DeviceKind::LgWebOs {
+        let cfg = require_webos_cfg(&state, &dev)?;
+        if req.delta == 0 {
+            let (volume, muted) = current_webos_audio(&state, &dev, ip, cfg).await;
+            return Ok(Json(VolumeStepResponse {
+                ok: true,
+                volume,
+                muted,
+                steps_sent: 0,
+            }));
+        }
+
+        let (cur_vol, cur_muted) = current_webos_audio(&state, &dev, ip, cfg).await;
+        let next_vol = if req.delta == 1 {
+            state.webos.volume_up(ip, cfg).await?;
+            cur_vol.saturating_add(1).min(100)
+        } else if req.delta == -1 {
+            state.webos.volume_down(ip, cfg).await?;
+            cur_vol.saturating_sub(1)
+        } else {
+            let target = (i16::from(cur_vol) + req.delta).clamp(0, 100) as u8;
+            state.webos.set_volume(ip, cfg, target).await?;
+            target
+        };
+
+        store_webos_audio(&state, &dev.id, next_vol, cur_muted).await;
+        emit_audio_sse(&state, next_vol, cur_muted, true, "absolute");
+        state.notify_user_activity();
+        return Ok(Json(VolumeStepResponse {
+            ok: true,
+            volume: next_vol,
+            muted: cur_muted,
+            steps_sent: 1,
+        }));
+    }
+
     if req.delta == 0 {
         let audio = state.ecp.get_audio_device(ip).await?;
         return Ok(Json(VolumeStepResponse {
@@ -263,6 +374,24 @@ async fn post_volume_target(
             dev.id
         )))
     })?;
+
+    if dev.kind == DeviceKind::LgWebOs {
+        let cfg = require_webos_cfg(&state, &dev)?;
+        let (cur_vol, cur_muted) = current_webos_audio(&state, &dev, ip, cfg).await;
+        // Zero-ramp atomic 1-frame volume jump
+        state.webos.set_volume(ip, cfg, req.target).await?;
+        let delta = i16::from(req.target) - i16::from(cur_vol);
+        store_webos_audio(&state, &dev.id, req.target, cur_muted).await;
+        emit_audio_sse(&state, req.target, cur_muted, true, "absolute");
+        state.notify_user_activity();
+        return Ok(Json(VolumeTargetResponse {
+            ok: true,
+            target: req.target,
+            volume: req.target,
+            muted: cur_muted,
+            delta,
+        }));
+    }
 
     // Cancel any previous volume ramp and install a fresh CancellationToken
     let token = CancellationToken::new();
@@ -336,6 +465,21 @@ async fn post_volume_mute(
         }));
     }
 
+    if dev.kind == DeviceKind::LgWebOs {
+        let cfg = require_webos_cfg(&state, &dev)?;
+        let (cur_vol, cur_muted) = current_webos_audio(&state, &dev, ip, cfg).await;
+        let next_muted = !cur_muted;
+        state.webos.set_mute(ip, cfg, next_muted).await?;
+        store_webos_audio(&state, &dev.id, cur_vol, next_muted).await;
+        emit_audio_sse(&state, cur_vol, next_muted, true, "absolute");
+        state.notify_user_activity();
+        return Ok(Json(VolumeMuteResponse {
+            ok: true,
+            muted: next_muted,
+            volume: cur_vol,
+        }));
+    }
+
     state
         .ecp
         .keypress(ip, RemoteKey::VolumeMute.as_ecp_str())
@@ -370,6 +514,64 @@ async fn refresh_roku_audio(state: &AppState, device_id: &str, ip: PrivateIpv4) 
                 .map(|a| (a.volume, a.muted))
                 .unwrap_or((0, false))
         }
+    }
+}
+
+fn require_webos_cfg<'a>(
+    state: &AppState,
+    dev: &'a DeviceRuntimeState,
+) -> Result<&'a LgWebOsConfig, AppError> {
+    match dev.webos_config.as_ref() {
+        Some(cfg) if cfg.has_client_key() => Ok(cfg),
+        _ => {
+            let inc = DiagnosticIncident::webos_pairing_required(format!(
+                "La TV LG '{}' requiere vinculación (client-key) para controlar el audio.",
+                dev.id
+            ))
+            .with_device_room(dev.room.clone());
+            state.record_and_emit_rca(inc.clone());
+            Err(inc.into())
+        }
+    }
+}
+
+async fn current_webos_audio(
+    state: &AppState,
+    dev: &DeviceRuntimeState,
+    ip: PrivateIpv4,
+    cfg: &LgWebOsConfig,
+) -> (u8, bool) {
+    if let Some(snap) = state
+        .webos
+        .get_telemetry_snapshot(ip)
+        .await
+        .and_then(|s| s.volume)
+    {
+        return (snap.volume, snap.muted);
+    }
+    if let Ok(snap) = state.webos.get_volume(ip, cfg).await {
+        return (snap.volume, snap.muted);
+    }
+    dev.audio
+        .as_ref()
+        .map(|a| (a.volume, a.muted))
+        .unwrap_or((0, false))
+}
+
+async fn store_webos_audio(state: &AppState, device_id: &str, volume: u8, muted: bool) {
+    let mut reg = state.registry.write().await;
+    if let Some(d) = reg.get_mut(device_id) {
+        let name = d
+            .audio
+            .as_ref()
+            .and_then(|a| a.audio_device_name.clone())
+            .or_else(|| Some("TV Speakers".to_string()));
+        d.audio = Some(AudioState {
+            volume,
+            muted,
+            audio_device_name: name,
+            global_muted: Some(muted),
+        });
     }
 }
 

@@ -9,7 +9,9 @@ use serde::Serialize;
 use crate::app_state::AppState;
 use crate::features::discovery::{format_ecp_mode, format_power_mode};
 use crate::shared::domain::rca::DiagnosticIncident;
-use crate::shared::domain::tv_identity::{DeviceKind, DiscoveryMethod, FireTvProtocolMode};
+use crate::shared::domain::tv_identity::{
+    DeviceKind, DiscoveryMethod, FireTvProtocolMode, LgWebOsConfig,
+};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -53,6 +55,8 @@ async fn get_health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> 
 async fn get_diagnostics(State(state): State<Arc<AppState>>) -> Json<DiagnosticsResponse> {
     let active = state.active_device().await;
 
+    let mut webos_snap_use_ssl: Option<bool> = None;
+
     // Best-effort RTT probe for active device
     if let Some(ref dev) = active {
         if let Some(ip) = dev.ip {
@@ -75,6 +79,29 @@ async fn get_diagnostics(State(state): State<Arc<AppState>>) -> Json<Diagnostics
                     } else {
                         let started = Instant::now();
                         if state.firetv.probe_reachable(ip, 450).await {
+                            state
+                                .diagnostics
+                                .set_last_rtt_ms(started.elapsed().as_millis() as u64);
+                        }
+                    }
+                }
+                DeviceKind::LgWebOs => {
+                    if let Some(snap) = state.webos.get_telemetry_snapshot(ip).await {
+                        if snap.port != 0 {
+                            webos_snap_use_ssl = Some(snap.use_ssl);
+                        }
+                        if let Some(rtt) = snap.last_rtt_ms {
+                            state.diagnostics.set_last_rtt_ms(rtt);
+                        }
+                    }
+                    if let Some(cfg) = dev.webos_config.as_ref().filter(|c| c.has_client_key()) {
+                        if let Ok(rtt) = state.webos.ping_rtt_ms(ip, cfg).await {
+                            state.diagnostics.set_last_rtt_ms(rtt);
+                        }
+                    } else {
+                        let started = Instant::now();
+                        if let Some((_port, use_ssl)) = state.webos.probe_port(ip, 450).await {
+                            webos_snap_use_ssl = Some(use_ssl);
                             state
                                 .diagnostics
                                 .set_last_rtt_ms(started.elapsed().as_millis() as u64);
@@ -130,6 +157,29 @@ async fn get_diagnostics(State(state): State<Arc<AppState>>) -> Json<Diagnostics
                         pairing.to_string(),
                         "firetv_lightning".to_string(),
                     )
+                }
+                DeviceKind::LgWebOs => {
+                    let cfg = dev.webos_config.as_ref();
+                    let has_key = cfg.is_some_and(LgWebOsConfig::has_client_key);
+                    let use_ssl = webos_snap_use_ssl
+                        .or_else(|| cfg.map(|c| c.use_ssl))
+                        .unwrap_or(true);
+                    let proto = if use_ssl {
+                        "webos_wss_3001"
+                    } else {
+                        "webos_ws_3000"
+                    };
+                    let pairing = if has_key {
+                        "paired"
+                    } else {
+                        "pairing_required"
+                    };
+                    let ecp = if use_ssl {
+                        "webos_ssap_wss"
+                    } else {
+                        "webos_ssap_ws"
+                    };
+                    (proto.to_string(), pairing.to_string(), ecp.to_string())
                 }
             };
             (

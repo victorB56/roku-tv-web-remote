@@ -13,12 +13,13 @@ use crate::shared::domain::catalog::ActiveApp;
 use crate::shared::domain::rca::{AppError, DiagnosticIncident};
 use crate::shared::domain::remote_keys::RemoteKey;
 use crate::shared::domain::tv_identity::{
-    DeviceCapabilities, DeviceInfo, DeviceKind, DiscoveryMethod, FireTvConfig, MacAddress,
-    PersistedDeviceEntry, PersistedDevicesFile, PowerMode, PrivateIpv4, DEVICES_SCHEMA_VERSION,
+    DeviceCapabilities, DeviceInfo, DeviceKind, DiscoveryMethod, FireTvConfig, LgWebOsConfig,
+    MacAddress, PersistedDeviceEntry, PersistedDevicesFile, PowerMode, PrivateIpv4,
+    DEVICES_SCHEMA_VERSION,
 };
 use crate::shared::ports::{
     DiagnosticsPort, EcpGateway, FireTvAdbState, FireTvGateway, FireTvStatus, LanDiscoveryPort,
-    StoragePort, WolPort,
+    NoopWebOsGateway, StoragePort, WebOsGateway, WolPort,
 };
 
 #[derive(Debug, Clone)]
@@ -88,6 +89,8 @@ pub struct DeviceRuntimeState {
     pub room: Option<String>,
     pub configured: bool,
     pub firetv_config: Option<FireTvConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webos_config: Option<LgWebOsConfig>,
     pub favorites: Vec<String>,
     pub hidden_apps: Vec<String>,
     pub device_info: Option<DeviceInfo>,
@@ -105,7 +108,11 @@ pub struct DeviceRuntimeState {
 
 impl DeviceRuntimeState {
     pub fn capabilities(&self) -> DeviceCapabilities {
-        DeviceCapabilities::for_device(self.kind, self.firetv_config.as_ref())
+        DeviceCapabilities::for_device(
+            self.kind,
+            self.firetv_config.as_ref(),
+            self.webos_config.as_ref(),
+        )
     }
 
     pub fn display_name(&self) -> String {
@@ -121,6 +128,7 @@ impl DeviceRuntimeState {
             .unwrap_or(match self.kind {
                 DeviceKind::RokuEcp => "Roku TV",
                 DeviceKind::FireTv => "Fire TV Stick",
+                DeviceKind::LgWebOs => "LG webOS TV",
             });
         match self.room.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(room) => format!("{room} · {base}"),
@@ -145,6 +153,7 @@ impl DeviceRuntimeState {
             room: entry.room,
             configured: true,
             firetv_config: entry.firetv_config,
+            webos_config: entry.webos_config,
             favorites: entry.favorites,
             hidden_apps: entry.hidden_apps,
             device_info: None,
@@ -180,6 +189,7 @@ impl DeviceRuntimeState {
                 .or_else(|| self.device_info.as_ref().map(|d| d.model_name.clone())),
             room: self.room.clone(),
             firetv_config: self.firetv_config.clone(),
+            webos_config: self.webos_config.clone(),
             favorites: self.favorites.clone(),
             hidden_apps: self.hidden_apps.clone(),
             last_discovery_method: self.discovery_method,
@@ -211,6 +221,7 @@ impl DeviceRuntimeState {
             active: is_active,
             capabilities: self.capabilities(),
             firetv_config: self.firetv_config.clone(),
+            webos_config: self.webos_config.as_ref().map(LgWebOsConfig::redacted_for_summary),
             last_rtt_ms: self.last_rtt_ms,
             last_seen_at: self.last_seen_at.clone(),
         }
@@ -234,6 +245,8 @@ pub struct DeviceSummary {
     pub active: bool,
     pub capabilities: DeviceCapabilities,
     pub firetv_config: Option<FireTvConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webos_config: Option<LgWebOsConfig>,
     pub last_rtt_ms: Option<u64>,
     pub last_seen_at: Option<String>,
 }
@@ -274,6 +287,7 @@ impl DeviceRegistry {
                 room: None,
                 configured: false,
                 firetv_config: None,
+                webos_config: None,
                 favorites: Vec::new(),
                 hidden_apps: Vec::new(),
                 device_info: None,
@@ -457,6 +471,7 @@ pub struct AppState {
     pub started_at: Instant,
     pub ecp: Arc<dyn EcpGateway>,
     pub firetv: Arc<dyn FireTvGateway>,
+    pub webos: Arc<dyn WebOsGateway>,
     pub lan: Arc<dyn LanDiscoveryPort>,
     pub wol: Arc<dyn WolPort>,
     pub storage: Arc<dyn StoragePort>,
@@ -469,15 +484,42 @@ pub struct AppState {
     pub running_macro_id: RwLock<Option<String>>,
     pub sleep_timers: Mutex<HashMap<String, SleepTimerState>>,
     pub firetv_icon_urls: RwLock<HashMap<String, String>>,
+    pub webos_icon_urls: RwLock<HashMap<String, String>>,
     pub icon_semaphore: Arc<Semaphore>,
     pub user_activity_notify: Arc<Notify>,
 }
 
 impl AppState {
+    /// Backward-compatible constructor wiring a `NoopWebOsGateway` (existing tests / callers stay unchanged).
+    #[allow(dead_code)]
     pub fn new(
         config: AppConfig,
         ecp: Arc<dyn EcpGateway>,
         firetv: Arc<dyn FireTvGateway>,
+        lan: Arc<dyn LanDiscoveryPort>,
+        wol: Arc<dyn WolPort>,
+        storage: Arc<dyn StoragePort>,
+        diagnostics: Arc<dyn DiagnosticsPort>,
+    ) -> Arc<Self> {
+        Self::with_gateways(
+            config,
+            ecp,
+            firetv,
+            Arc::new(NoopWebOsGateway::new()),
+            lan,
+            wol,
+            storage,
+            diagnostics,
+        )
+    }
+
+    /// Full constructor including the LG webOS gateway (`LgWebOsSsapAdapter` in production, mock in tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_gateways(
+        config: AppConfig,
+        ecp: Arc<dyn EcpGateway>,
+        firetv: Arc<dyn FireTvGateway>,
+        webos: Arc<dyn WebOsGateway>,
         lan: Arc<dyn LanDiscoveryPort>,
         wol: Arc<dyn WolPort>,
         storage: Arc<dyn StoragePort>,
@@ -490,6 +532,7 @@ impl AppState {
             started_at: Instant::now(),
             ecp,
             firetv,
+            webos,
             lan,
             wol,
             storage,
@@ -502,6 +545,7 @@ impl AppState {
             running_macro_id: RwLock::new(None),
             sleep_timers: Mutex::new(HashMap::new()),
             firetv_icon_urls: RwLock::new(HashMap::new()),
+            webos_icon_urls: RwLock::new(HashMap::new()),
             icon_semaphore: Arc::new(Semaphore::new(3)),
             user_activity_notify: Arc::new(Notify::new()),
         })
@@ -619,6 +663,9 @@ impl AppState {
                                     let _ = self.firetv.send_key_action(ip, tok, act, "keyUp").await;
                                 }
                             }
+                        }
+                        DeviceKind::LgWebOs => {
+                            // Pointer-socket key repeat is cancelled via `hold.cancel_token` above; nothing to release.
                         }
                     }
                 }
