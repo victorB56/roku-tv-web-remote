@@ -412,6 +412,21 @@ async fn get_apps(
             let ext_inputs = ext_res.unwrap_or_default();
             let launch_points = match lp_res {
                 Ok(lps) => lps,
+                Err(err) if err.incident().code == RootCauseCode::WebOsWsDisconnected => {
+                    // TV is simply asleep/off in standby — return empty catalog quietly without spamming RCA banner
+                    let mut reg = state.registry.write().await;
+                    if let Some(d) = reg.get_mut(&dev.id) {
+                        d.online = false;
+                        d.power_mode = crate::shared::domain::tv_identity::PowerMode::DisplayOff;
+                    }
+                    return Ok(Json(AppsCatalogResponse {
+                        inputs: Vec::new(),
+                        apps: Vec::new(),
+                        favorites: dev.favorites,
+                        hidden: dev.hidden_apps,
+                        app_order: dev.app_order,
+                    }));
+                }
                 Err(err) => {
                     state.record_and_emit_rca(
                         err.incident().clone().with_device_room(dev.room.clone()),
