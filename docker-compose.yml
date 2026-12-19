@@ -16,3 +16,30 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  caddy-https:
+    build: ./caddy
+    container_name: roku-tv-caddy-https
+    profiles: ["https"]
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      - roku-web
+    environment:
+      HTTPS_DOMAIN: ${HTTPS_DOMAIN:?Set HTTPS_DOMAIN in .env}
+      DUCKDNS_TOKEN: ${DUCKDNS_TOKEN:?Set DUCKDNS_TOKEN in .env}
+      HTTPS_BIND_IP: ${HTTPS_BIND_IP:-0.0.0.0}
+      PORT: ${PORT:-8090}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  caddy_data:
+  caddy_config:

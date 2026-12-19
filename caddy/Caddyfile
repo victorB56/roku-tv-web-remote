@@ -1,0 +1,18 @@
+{
+	# Transparent LAN HTTPS via Let's Encrypt DNS-01 (no open router ports required)
+	acme_dns duckdns {$DUCKDNS_TOKEN}
+}
+
+{$HTTPS_DOMAIN} {
+	bind {$HTTPS_BIND_IP:0.0.0.0}
+
+	tls {
+		dns duckdns {$DUCKDNS_TOKEN}
+		resolvers 1.1.1.1 8.8.8.8
+	}
+
+	reverse_proxy 127.0.0.1:{$PORT:8090} {
+		# Disable response buffering so SSE (/api/events) streams with zero latency
+		flush_interval -1
+	}
+}
