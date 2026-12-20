@@ -166,6 +166,19 @@ export class WebProxyTransport extends RokuTransport {
     return this.#request('POST', '/api/devices/webos/pair/pin', payload);
   }
 
+  startAndroidTvPair(ip, pairingPort = 6467) {
+    return this.#request('POST', '/api/devices/androidtv/pair/start', {
+      ip,
+      pairing_port: pairingPort,
+    });
+  }
+
+  verifyAndroidTvPair(ip, pin, deviceId = null) {
+    const payload = { ip, pin };
+    if (deviceId) payload.device_id = deviceId;
+    return this.#request('POST', '/api/devices/androidtv/pair/verify', payload);
+  }
+
   // 2. Power
   setPower(action) {
     return this.#request('POST', '/api/power', { action });

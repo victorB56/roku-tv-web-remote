@@ -10,6 +10,7 @@ pub enum DiagnosticLayer {
     FireTvLightning,
     AdbProtocol,
     WebOsSsap,
+    AndroidTvRemote,
     DomainGuard,
     Application,
     Storage,
@@ -67,6 +68,12 @@ pub enum RootCauseCode {
     WebOsTlsHandshakeFailed,
     #[serde(rename = "WEBOS_WS_DISCONNECTED")]
     WebOsWsDisconnected,
+    #[serde(rename = "ANDROIDTV_PAIRING_REQUIRED")]
+    AndroidTvPairingRequired,
+    #[serde(rename = "ANDROIDTV_PIN_INVALID")]
+    AndroidTvPinInvalid,
+    #[serde(rename = "ANDROIDTV_CONNECTION_FAILED")]
+    AndroidTvConnectionFailed,
     FeatureUnsupportedForDevice,
 }
 
@@ -116,7 +123,9 @@ impl DiagnosticIncident {
 
     pub fn http_status(&self) -> u16 {
         match self.code {
-            RootCauseCode::FireTvPinRequired | RootCauseCode::WebOsPairingRequired => 401,
+            RootCauseCode::FireTvPinRequired
+            | RootCauseCode::WebOsPairingRequired
+            | RootCauseCode::AndroidTvPairingRequired => 401,
             RootCauseCode::EcpPermissionLimited
             | RootCauseCode::Rfc1918SecurityReject
             | RootCauseCode::FireTvAdbUnauthorized
@@ -129,7 +138,8 @@ impl DiagnosticIncident {
             | RootCauseCode::UnsupportedDeepLink
             | RootCauseCode::InvalidRequest
             | RootCauseCode::FireTvPinInvalid
-            | RootCauseCode::WebOsPinInvalid => 400,
+            | RootCauseCode::WebOsPinInvalid
+            | RootCauseCode::AndroidTvPinInvalid => 400,
             RootCauseCode::DeviceNotFound | RootCauseCode::MacroNotFound => 404,
             RootCauseCode::TvDeepSleepWowlan
             | RootCauseCode::FireTvUsbPowerSuspected
@@ -138,7 +148,8 @@ impl DiagnosticIncident {
             RootCauseCode::EcpRequestFailed
             | RootCauseCode::EcpXmlParseError
             | RootCauseCode::FireTvRequestFailed
-            | RootCauseCode::WebOsTlsHandshakeFailed => 502,
+            | RootCauseCode::WebOsTlsHandshakeFailed
+            | RootCauseCode::AndroidTvConnectionFailed => 502,
             RootCauseCode::StorageIoError => 500,
             RootCauseCode::DhcpIpDriftHealed
             | RootCauseCode::SsdpMulticastBlocked
@@ -462,6 +473,38 @@ impl DiagnosticIncident {
             format!("El canal WebSocket SSAP con la TV LG ({endpoint}) se cerró inesperadamente."),
             detail,
             "Usa el botón Encender (Smart Wake) o pulsa Redescubrir TV si cambió su IP por DHCP.",
+        )
+    }
+    pub fn androidtv_pairing_required(evidence: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::AndroidTvPairingRequired,
+            DiagnosticLayer::AndroidTvRemote,
+            DiagnosticSeverity::Warning,
+            "El dispositivo Android TV / Izzi TV aún no está vinculado con este servidor.",
+            evidence,
+            "Abre el asistente de vinculación y captura el código hexadecimal de 6 caracteres que aparece en tu TV.",
+        )
+    }
+
+    pub fn androidtv_pin_invalid(evidence: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::AndroidTvPinInvalid,
+            DiagnosticLayer::AndroidTvRemote,
+            DiagnosticSeverity::Warning,
+            "El código de 6 caracteres ingresado para Android TV es inválido o expiró.",
+            evidence,
+            "Vuelve a iniciar la vinculación y captura exactamente los 6 caracteres hexadecimales mostrados en pantalla.",
+        )
+    }
+
+    pub fn androidtv_connection_failed(target: &str, evidence: impl Into<String>) -> Self {
+        Self::new(
+            RootCauseCode::AndroidTvConnectionFailed,
+            DiagnosticLayer::AndroidTvRemote,
+            DiagnosticSeverity::Error,
+            format!("No se pudo conectar al servicio Android TV Remote v2 ({target})."),
+            evidence,
+            "Verifica que la caja Android TV / Izzi TV esté encendida en la misma red Wi-Fi y responde en el puerto 6466.",
         )
     }
 }

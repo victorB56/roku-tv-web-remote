@@ -88,6 +88,32 @@ async fn post_power(
                     woke_via_wol,
                 }))
             }
+            DeviceKind::AndroidTv => {
+                let ip = dev.ip.ok_or_else(|| {
+                    AppError::from(DiagnosticIncident::device_not_found(format!(
+                        "El dispositivo '{}' no tiene IP configurada.",
+                        dev.id
+                    )))
+                })?;
+                let mut woke_via_wol = false;
+                if let Some(mac) = dev.mac {
+                    let _ = state.wol.send_magic_packet(&mac, Some(ip.broadcast_24())).await;
+                    woke_via_wol = true;
+                }
+                if let Some(cfg) = dev.androidtv_config.as_ref().filter(|c| c.paired) {
+                    let _ = state
+                        .androidtv
+                        .send_key(ip, cfg.control_port, RemoteKey::PowerOn)
+                        .await;
+                }
+                state.notify_user_activity();
+                Ok(Json(PowerResponse {
+                    ok: true,
+                    action: "on".to_string(),
+                    power_mode: "PowerOn".to_string(),
+                    woke_via_wol,
+                }))
+            }
         },
         other => Err(DiagnosticIncident::invalid_request(
             format!("Acción de energía inválida: '{other}'"),
@@ -108,6 +134,7 @@ async fn post_power_screen(
             DeviceKind::RokuEcp => "Roku TV",
             DeviceKind::FireTv => "Fire TV Stick",
             DeviceKind::LgWebOs => "LG webOS TV",
+            DeviceKind::AndroidTv => "Android TV",
         };
         let inc = DiagnosticIncident::feature_unsupported_for_device(
             "Modo Solo Audio (apagar pantalla)",
@@ -313,6 +340,29 @@ async fn power_off_device_inner(
                 return Err(err);
             }
             state.webos.disconnect(ip).await;
+            {
+                let mut reg = state.registry.write().await;
+                if let Some(d) = reg.get_mut(&dev.id) {
+                    d.power_mode = PowerMode::DisplayOff;
+                }
+            }
+            let sse_state = build_state_payload(state).await;
+            state.emit_sse("state", sse_state);
+            Ok(())
+        }
+        DeviceKind::AndroidTv => {
+            let cfg = dev.androidtv_config.as_ref().filter(|c| c.paired).ok_or_else(|| {
+                let inc = DiagnosticIncident::androidtv_pairing_required(
+                    "Vincula primero tu Android TV / Izzi TV para poder apagarlo.",
+                )
+                .with_device_room(dev.room.clone());
+                state.record_and_emit_rca(inc.clone());
+                AppError::from(inc)
+            })?;
+            state
+                .androidtv
+                .send_key(ip, cfg.control_port, RemoteKey::PowerOff)
+                .await?;
             {
                 let mut reg = state.registry.write().await;
                 if let Some(d) = reg.get_mut(&dev.id) {

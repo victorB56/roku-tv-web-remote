@@ -1323,6 +1323,13 @@ dialog.modal::backdrop {
   box-shadow: 0 0 14px rgba(255, 31, 106, 0.34);
 }
 
+.quick-device-pill.is-active[data-kind="android_tv"] {
+  border-color: #34d399;
+  background: rgba(16, 185, 129, 0.24);
+  color: #ffffff;
+  box-shadow: 0 0 14px rgba(16, 185, 129, 0.34);
+}
+
 .quick-device-pill__tag {
   font-size: 0.7rem;
   font-weight: 700;
@@ -1347,6 +1354,12 @@ dialog.modal::backdrop {
   color: #ff85b3;
 }
 
+.quick-device-pill__tag--androidtv,
+.device-switcher__kind-badge--androidtv {
+  background: rgba(16, 185, 129, 0.24);
+  color: #6ee7b7;
+}
+
 .quick-device-pill--add {
   border-style: dashed;
   color: var(--text-muted);
@@ -1355,6 +1368,25 @@ dialog.modal::backdrop {
 .quick-device-pill--add:hover {
   color: var(--accent-bright);
   border-color: var(--accent-bright);
+}
+
+.numpad-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.numpad-btn {
+  min-height: 48px;
+  font-size: 1.1rem;
+  font-weight: 800;
+}
+
+.numpad-btn--ok {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: #ffffff;
 }
 
 .skeleton-row {
@@ -1950,6 +1982,10 @@ dialog.modal::backdrop {
   border-color: #ff3385;
 }
 
+.wizard-tv-card[data-kind="android_tv"]:hover {
+  border-color: #34d399;
+}
+
 .wizard-tv-card__left {
   display: flex;
   align-items: center;
@@ -1983,6 +2019,12 @@ dialog.modal::backdrop {
   background: rgba(224, 0, 90, 0.24);
   border: 1px solid rgba(255, 51, 133, 0.5);
   color: #ff85b3;
+}
+
+.wizard-brand-dot[data-kind="android_tv"] {
+  background: rgba(16, 185, 129, 0.22);
+  border: 1px solid rgba(52, 211, 153, 0.5);
+  color: #6ee7b7;
 }
 
 .wizard-tv-card__text {

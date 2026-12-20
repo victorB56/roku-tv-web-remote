@@ -1,3 +1,5 @@
+pub mod androidtv_proto;
+pub mod androidtv_remote2;
 pub mod ecp_reqwest;
 pub mod file_storage;
 pub mod firetv_adb;

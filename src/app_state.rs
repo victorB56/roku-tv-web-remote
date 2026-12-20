@@ -13,13 +13,14 @@ use crate::shared::domain::catalog::ActiveApp;
 use crate::shared::domain::rca::{AppError, DiagnosticIncident};
 use crate::shared::domain::remote_keys::RemoteKey;
 use crate::shared::domain::tv_identity::{
-    DeviceCapabilities, DeviceInfo, DeviceKind, DiscoveryMethod, FireTvConfig, LgWebOsConfig,
-    MacAddress, PersistedDeviceEntry, PersistedDevicesFile, PowerMode, PrivateIpv4,
+    AndroidTvConfig, DeviceCapabilities, DeviceInfo, DeviceKind, DiscoveryMethod, FireTvConfig,
+    LgWebOsConfig, MacAddress, PersistedDeviceEntry, PersistedDevicesFile, PowerMode, PrivateIpv4,
     DEVICES_SCHEMA_VERSION,
 };
+use crate::shared::infra::androidtv_remote2::AndroidTvRemote2Client;
 use crate::shared::ports::{
-    DiagnosticsPort, EcpGateway, FireTvAdbState, FireTvGateway, FireTvStatus, LanDiscoveryPort,
-    NoopWebOsGateway, StoragePort, WebOsGateway, WolPort,
+    AndroidTvGateway, DiagnosticsPort, EcpGateway, FireTvAdbState, FireTvGateway, FireTvStatus,
+    LanDiscoveryPort, NoopWebOsGateway, StoragePort, WebOsGateway, WolPort,
 };
 
 #[derive(Debug, Clone)]
@@ -91,6 +92,8 @@ pub struct DeviceRuntimeState {
     pub firetv_config: Option<FireTvConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webos_config: Option<LgWebOsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub androidtv_config: Option<AndroidTvConfig>,
     pub favorites: Vec<String>,
     pub hidden_apps: Vec<String>,
     #[serde(default)]
@@ -110,10 +113,11 @@ pub struct DeviceRuntimeState {
 
 impl DeviceRuntimeState {
     pub fn capabilities(&self) -> DeviceCapabilities {
-        DeviceCapabilities::for_device(
+        DeviceCapabilities::for_device_full(
             self.kind,
             self.firetv_config.as_ref(),
             self.webos_config.as_ref(),
+            self.androidtv_config.as_ref(),
         )
     }
 
@@ -131,6 +135,7 @@ impl DeviceRuntimeState {
                 DeviceKind::RokuEcp => "Roku TV",
                 DeviceKind::FireTv => "Fire TV Stick",
                 DeviceKind::LgWebOs => "LG webOS TV",
+                DeviceKind::AndroidTv => "Android TV",
             });
         match self.room.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(room) => format!("{room} · {base}"),
@@ -156,6 +161,7 @@ impl DeviceRuntimeState {
             configured: true,
             firetv_config: entry.firetv_config,
             webos_config: entry.webos_config,
+            androidtv_config: entry.androidtv_config,
             favorites: entry.favorites,
             hidden_apps: entry.hidden_apps,
             app_order: entry.app_order,
@@ -193,6 +199,7 @@ impl DeviceRuntimeState {
             room: self.room.clone(),
             firetv_config: self.firetv_config.clone(),
             webos_config: self.webos_config.clone(),
+            androidtv_config: self.androidtv_config.clone(),
             favorites: self.favorites.clone(),
             hidden_apps: self.hidden_apps.clone(),
             app_order: self.app_order.clone(),
@@ -226,6 +233,7 @@ impl DeviceRuntimeState {
             capabilities: self.capabilities(),
             firetv_config: self.firetv_config.clone(),
             webos_config: self.webos_config.as_ref().map(LgWebOsConfig::redacted_for_summary),
+            androidtv_config: self.androidtv_config.clone(),
             last_rtt_ms: self.last_rtt_ms,
             last_seen_at: self.last_seen_at.clone(),
         }
@@ -251,6 +259,8 @@ pub struct DeviceSummary {
     pub firetv_config: Option<FireTvConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webos_config: Option<LgWebOsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub androidtv_config: Option<AndroidTvConfig>,
     pub last_rtt_ms: Option<u64>,
     pub last_seen_at: Option<String>,
 }
@@ -292,6 +302,7 @@ impl DeviceRegistry {
                 configured: false,
                 firetv_config: None,
                 webos_config: None,
+                androidtv_config: None,
                 favorites: Vec::new(),
                 hidden_apps: Vec::new(),
                 app_order: Vec::new(),
@@ -477,6 +488,7 @@ pub struct AppState {
     pub ecp: Arc<dyn EcpGateway>,
     pub firetv: Arc<dyn FireTvGateway>,
     pub webos: Arc<dyn WebOsGateway>,
+    pub androidtv: Arc<dyn AndroidTvGateway>,
     pub lan: Arc<dyn LanDiscoveryPort>,
     pub wol: Arc<dyn WolPort>,
     pub storage: Arc<dyn StoragePort>,
@@ -531,6 +543,8 @@ impl AppState {
         diagnostics: Arc<dyn DiagnosticsPort>,
     ) -> Arc<Self> {
         let initial_registry = DeviceRegistry::from_config(&config);
+        let androidtv: Arc<dyn AndroidTvGateway> =
+            Arc::new(AndroidTvRemote2Client::new(&config.data_dir));
         let (sse_tx, _) = broadcast::channel(64);
         Arc::new(Self {
             config,
@@ -538,6 +552,7 @@ impl AppState {
             ecp,
             firetv,
             webos,
+            androidtv,
             lan,
             wol,
             storage,
@@ -673,6 +688,11 @@ impl AppState {
                         }
                         DeviceKind::LgWebOs => {
                             // Pointer-socket key repeat is cancelled via `hold.cancel_token` above; nothing to release.
+                        }
+                        DeviceKind::AndroidTv => {
+                            if let Some(cfg) = dev.androidtv_config.as_ref().filter(|c| c.paired) {
+                                let _ = self.androidtv.key_up(ip, cfg.control_port, held_key).await;
+                            }
                         }
                     }
                 }

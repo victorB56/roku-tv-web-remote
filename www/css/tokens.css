@@ -105,6 +105,22 @@ html[data-device-theme="webos"] {
   --accent-glow: rgba(255, 31, 106, 0.42);
 }
 
+/* Android TV / Google TV / Izzi TV Palette (Obsidian Teal + Google Emerald) */
+html[data-device-theme="androidtv"] {
+  --bg-surface: #070f0d;
+  --bg-elevated: #0d1916;
+  --bg-interactive: #142621;
+  --bg-interactive-hover: #1b332d;
+
+  --border-subtle: rgba(16, 185, 129, 0.14);
+  --border-strong: rgba(52, 211, 153, 0.30);
+
+  --accent: #10b981;
+  --accent-bright: #34d399;
+  --accent-dim: rgba(16, 185, 129, 0.18);
+  --accent-glow: rgba(52, 211, 153, 0.40);
+}
+
 *,
 *::before,
 *::after {

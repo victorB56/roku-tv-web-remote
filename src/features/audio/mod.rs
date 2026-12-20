@@ -101,6 +101,23 @@ async fn get_audio(
         }));
     }
 
+    if dev.kind == DeviceKind::AndroidTv {
+        let live = match dev.ip {
+            Some(ip) => state.androidtv.live_state(ip).await,
+            None => Default::default(),
+        };
+        let (vol_pct, avail) = match (live.volume_level, live.volume_max) {
+            (Some(lvl), Some(max)) if max > 0 => (((lvl * 100) / max).min(100) as u8, true),
+            _ => (0, false),
+        };
+        return Ok(Json(AudioResponse {
+            volume: vol_pct,
+            muted: live.muted.unwrap_or(false),
+            available: avail,
+            mode: "relative".to_string(),
+        }));
+    }
+
     if dev.kind == DeviceKind::LgWebOs {
         let Some(ip) = dev.ip else {
             return Ok(Json(AudioResponse {
@@ -273,6 +290,41 @@ async fn post_volume_step(
         }));
     }
 
+    if dev.kind == DeviceKind::AndroidTv {
+        let cfg = dev.androidtv_config.as_ref().filter(|c| c.paired).ok_or_else(|| {
+            let inc = DiagnosticIncident::androidtv_pairing_required(
+                "Vincula tu Android TV para controlar el volumen.",
+            )
+            .with_device_room(dev.room.clone());
+            state.record_and_emit_rca(inc.clone());
+            AppError::from(inc)
+        })?;
+        let clamped_steps = req.delta.unsigned_abs().min(10) as u8;
+        let key = if req.delta > 0 {
+            RemoteKey::VolumeUp
+        } else {
+            RemoteKey::VolumeDown
+        };
+        for idx in 0..clamped_steps {
+            state.androidtv.send_key(ip, cfg.control_port, key).await?;
+            if idx + 1 < clamped_steps {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }
+        let live = state.androidtv.live_state(ip).await;
+        let vol_pct = match (live.volume_level, live.volume_max) {
+            (Some(lvl), Some(max)) if max > 0 => ((lvl * 100) / max).min(100) as u8,
+            _ => 0,
+        };
+        state.notify_user_activity();
+        return Ok(Json(VolumeStepResponse {
+            ok: true,
+            volume: vol_pct,
+            muted: live.muted.unwrap_or(false),
+            steps_sent: clamped_steps,
+        }));
+    }
+
     if dev.kind == DeviceKind::LgWebOs {
         let cfg = require_webos_cfg(&state, &dev)?;
         if req.delta == 0 {
@@ -375,6 +427,16 @@ async fn post_volume_target(
         )))
     })?;
 
+    if dev.kind == DeviceKind::AndroidTv {
+        let inc = DiagnosticIncident::feature_unsupported_for_device(
+            "Volumen objetivo absoluto",
+            "Android TV",
+        )
+        .with_device_room(dev.room.clone());
+        state.record_and_emit_rca(inc.clone());
+        return Err(inc.into());
+    }
+
     if dev.kind == DeviceKind::LgWebOs {
         let cfg = require_webos_cfg(&state, &dev)?;
         let (cur_vol, cur_muted) = current_webos_audio(&state, &dev, ip, cfg).await;
@@ -462,6 +524,32 @@ async fn post_volume_mute(
             ok: true,
             muted: false,
             volume: 0,
+        }));
+    }
+
+    if dev.kind == DeviceKind::AndroidTv {
+        let cfg = dev.androidtv_config.as_ref().filter(|c| c.paired).ok_or_else(|| {
+            let inc = DiagnosticIncident::androidtv_pairing_required(
+                "Vincula tu Android TV para silenciar el audio.",
+            )
+            .with_device_room(dev.room.clone());
+            state.record_and_emit_rca(inc.clone());
+            AppError::from(inc)
+        })?;
+        state
+            .androidtv
+            .send_key(ip, cfg.control_port, RemoteKey::VolumeMute)
+            .await?;
+        let live = state.androidtv.live_state(ip).await;
+        let vol_pct = match (live.volume_level, live.volume_max) {
+            (Some(lvl), Some(max)) if max > 0 => ((lvl * 100) / max).min(100) as u8,
+            _ => 0,
+        };
+        state.notify_user_activity();
+        return Ok(Json(VolumeMuteResponse {
+            ok: true,
+            muted: live.muted.unwrap_or(false),
+            volume: vol_pct,
         }));
     }
 

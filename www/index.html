@@ -295,7 +295,7 @@
                 <span aria-hidden="true">🔊</span> Vol +
               </button>
             </div>
-            <p class="helper-text">Control por pasos relativos vía ADB (:5555) hacia audio Bluetooth o barra HDMI-CEC.</p>
+            <p class="helper-text" id="audio-relative-helper">Control por pasos relativos de volumen (Vol − / Silencio / Vol +).</p>
           </div>
 
           <!-- Mode C: Unsupported IR Only (Fire TV on offline TV) -->
@@ -306,6 +306,39 @@
             <button type="button" class="btn btn--ghost btn--sm" id="btn-audio-enable-adb">
               ¿Usas bocina Bluetooth o barra HDMI-CEC? Activar ADB
             </button>
+          </div>
+        </div>
+
+        <!-- TV Channels Card (Visible for Android TV / Izzi TV, LG webOS & Roku TV) -->
+        <div class="card" id="remote-channels-card">
+          <div class="card__header">
+            <h2 class="card__title">Canales de TV</h2>
+            <button type="button" class="btn btn--ghost btn--sm" id="btn-toggle-numpad" aria-expanded="false" aria-controls="remote-numpad">🔢 Teclado 0–9</button>
+          </div>
+          <div class="audio-relative-row" role="group" aria-label="Control de canales de TV">
+            <button type="button" class="step-btn audio-rel-btn" data-key="ChannelDown" aria-label="Canal anterior">
+              <span aria-hidden="true">▼</span> Canal −
+            </button>
+            <button type="button" class="step-btn audio-rel-btn" data-key="InputTuner" aria-label="Guía de canales">
+              <span aria-hidden="true">📺</span> Guía
+            </button>
+            <button type="button" class="step-btn audio-rel-btn" data-key="ChannelUp" aria-label="Canal siguiente">
+              <span aria-hidden="true">▲</span> Canal +
+            </button>
+          </div>
+          <div class="numpad-grid" id="remote-numpad" hidden role="group" aria-label="Teclado numérico de canales">
+            <button type="button" class="step-btn numpad-btn" data-digit="1">1</button>
+            <button type="button" class="step-btn numpad-btn" data-digit="2">2</button>
+            <button type="button" class="step-btn numpad-btn" data-digit="3">3</button>
+            <button type="button" class="step-btn numpad-btn" data-digit="4">4</button>
+            <button type="button" class="step-btn numpad-btn" data-digit="5">5</button>
+            <button type="button" class="step-btn numpad-btn" data-digit="6">6</button>
+            <button type="button" class="step-btn numpad-btn" data-digit="7">7</button>
+            <button type="button" class="step-btn numpad-btn" data-digit="8">8</button>
+            <button type="button" class="step-btn numpad-btn" data-digit="9">9</button>
+            <button type="button" class="step-btn numpad-btn numpad-btn--fn" data-key="Backspace" aria-label="Borrar">⌫</button>
+            <button type="button" class="step-btn numpad-btn" data-digit="0">0</button>
+            <button type="button" class="step-btn numpad-btn numpad-btn--ok" data-key="Select" aria-label="Ir al canal">OK</button>
           </div>
         </div>
       </section>
@@ -763,6 +796,7 @@
               <button type="button" class="chip-btn is-active" id="setup-kind-roku" data-setup-kind="roku_ecp" data-manual-kind="roku_ecp" aria-pressed="true">📺 Roku TV</button>
               <button type="button" class="chip-btn" id="setup-kind-firetv" data-setup-kind="fire_tv" data-manual-kind="fire_tv" aria-pressed="false">🔥 Fire TV</button>
               <button type="button" class="chip-btn" id="setup-kind-webos" data-setup-kind="lg_webos" data-manual-kind="lg_webos" aria-pressed="false">✨ LG webOS</button>
+              <button type="button" class="chip-btn" id="setup-kind-androidtv" data-setup-kind="android_tv" data-manual-kind="android_tv" aria-pressed="false">🤖 Android TV / Izzi</button>
             </div>
             <div class="setup-manual-row">
               <input type="text" class="text-input" id="setup-manual-ip" placeholder="Ej. 192.168.1.105" inputmode="decimal">
@@ -848,6 +882,22 @@
           </div>
 
           <p class="wizard-tip">💡 Para encender la TV desde el celular cuando esté apagada, activa &quot;Encendido de TV con móvil (Wi-Fi)&quot; en Configuración → General → Dispositivos externos.</p>
+        </div>
+
+        <!-- Android TV / Izzi TV 6-Char Hex PIN Pairing Card -->
+        <div class="wizard-pin-card" id="setup-androidtv-card" hidden>
+          <div class="wizard-pin-card__head">
+            <div>
+              <strong>Código de 6 caracteres en tu Android TV / Izzi TV</strong>
+              <p class="helper-text" id="setup-androidtv-hint">Pulsa el botón para mostrar el código en tu TV y escríbelo abajo (letras A–F y números 0–9).</p>
+            </div>
+            <span class="ecp-pill ecp-pill--warn" id="setup-androidtv-status">Pendiente</span>
+          </div>
+          <div class="wizard-pin-row">
+            <input type="text" class="text-input wizard-pin-input" id="setup-androidtv-pin" placeholder="A1B2C3" maxlength="6" autocomplete="one-time-code" style="text-transform:uppercase;letter-spacing:0.2em;" aria-label="Código hexadecimal de 6 caracteres">
+            <button type="button" class="btn btn--ghost btn--sm" id="btn-androidtv-pin-start">📺 Mostrar código</button>
+            <button type="button" class="btn btn--primary btn--sm" id="btn-androidtv-pin-verify">Verificar ✓</button>
+          </div>
         </div>
 
         <!-- Technical Advanced Settings (Collapsed & Clean) -->

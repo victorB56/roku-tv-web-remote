@@ -533,6 +533,31 @@ async fn get_apps(
                 app_order,
             }))
         }
+        DeviceKind::AndroidTv => {
+            let curated = crate::shared::infra::androidtv_remote2::curated_androidtv_apps();
+            let mut apps = Vec::with_capacity(curated.len());
+            for item in curated {
+                let is_fav = fav_set.contains(item.id.as_str());
+                let is_hidden = hidden_set.contains(item.id.as_str());
+                apps.push(AppItemDto {
+                    id: item.id,
+                    name: item.name,
+                    item_type: "appl".to_string(),
+                    version: item.version,
+                    icon_url: String::new(),
+                    favorite: is_fav,
+                    hidden: is_hidden,
+                });
+            }
+            sort_apps_with_order(&mut apps, &app_order);
+            Ok(Json(AppsCatalogResponse {
+                inputs: Vec::new(),
+                apps,
+                favorites,
+                hidden,
+                app_order,
+            }))
+        }
     }
 }
 
@@ -541,7 +566,7 @@ async fn get_tv_channels(
     Query(query): Query<DeviceQuery>,
 ) -> Result<Json<TvChannelsResponse>, AppError> {
     let dev = state.resolve_device(query.device_id.as_deref()).await?;
-    if dev.kind == DeviceKind::FireTv {
+    if dev.kind == DeviceKind::FireTv || dev.kind == DeviceKind::AndroidTv {
         return Ok(Json(TvChannelsResponse {
             channels: Vec::new(),
         }));
@@ -842,6 +867,30 @@ async fn post_launch(
                 });
             }
         }
+        DeviceKind::AndroidTv => {
+            let cfg = dev.androidtv_config.as_ref().filter(|c| c.paired).ok_or_else(|| {
+                let inc = DiagnosticIncident::androidtv_pairing_required(
+                    "Vincula primero tu Android TV para abrir aplicaciones.",
+                )
+                .with_device_room(dev.room.clone());
+                state.record_and_emit_rca(inc.clone());
+                AppError::from(inc)
+            })?;
+            state
+                .androidtv
+                .launch_app_link(ip, cfg.control_port, &app_id)
+                .await?;
+            let mut reg = state.registry.write().await;
+            if let Some(d) = reg.get_mut(&dev.id) {
+                d.active_app = Some(ActiveApp {
+                    id: Some(app_id.clone()),
+                    name: app_id.clone(),
+                    kind: Some(AppKind::App),
+                    app_type: Some("appl".to_string()),
+                    ui_location: None,
+                });
+            }
+        }
     }
 
     state.notify_user_activity();
@@ -1023,6 +1072,32 @@ async fn post_deeplink(
             Ok(Json(DeepLinkResponse {
                 ok: true,
                 app_id: webos_app.to_string(),
+                content_id: target.content_id,
+                media_type: target.media_type,
+            }))
+        }
+        DeviceKind::AndroidTv => {
+            let ip = dev.ip.ok_or_else(|| {
+                AppError::from(DiagnosticIncident::device_not_found(
+                    "El dispositivo Android TV no tiene IP configurada.",
+                ))
+            })?;
+            let cfg = dev.androidtv_config.as_ref().filter(|c| c.paired).ok_or_else(|| {
+                let inc = DiagnosticIncident::androidtv_pairing_required(
+                    "Vincula primero tu Android TV para enviar enlaces.",
+                )
+                .with_device_room(dev.room.clone());
+                state.record_and_emit_rca(inc.clone());
+                AppError::from(inc)
+            })?;
+            state
+                .androidtv
+                .launch_app_link(ip, cfg.control_port, &req.url)
+                .await?;
+            state.notify_user_activity();
+            Ok(Json(DeepLinkResponse {
+                ok: true,
+                app_id: req.url,
                 content_id: target.content_id,
                 media_type: target.media_type,
             }))

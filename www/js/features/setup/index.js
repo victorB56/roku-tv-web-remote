@@ -26,6 +26,7 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
   const btnKindRoku = document.getElementById('setup-kind-roku');
   const btnKindFireTv = document.getElementById('setup-kind-firetv');
   const btnKindWebOs = document.getElementById('setup-kind-webos');
+  const btnKindAndroidTv = document.getElementById('setup-kind-androidtv');
 
   const selectedDot = document.getElementById('setup-selected-dot');
   const selectedName = document.getElementById('setup-selected-name');
@@ -69,6 +70,15 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
   const btnWebOsPinRetry = document.getElementById('btn-webos-pin-retry');
   const btnWebOsToggleMode = document.getElementById('btn-webos-toggle-mode');
 
+  // Android TV / Izzi TV 6-Char Hex PIN Card elements
+  const androidTvCard = document.getElementById('setup-androidtv-card');
+  const androidTvHint = document.getElementById('setup-androidtv-hint');
+  const androidTvStatusPill = document.getElementById('setup-androidtv-status');
+  const androidTvPinInput = document.getElementById('setup-androidtv-pin');
+  const btnAndroidTvPinStart = document.getElementById('btn-androidtv-pin-start');
+  const btnAndroidTvPinVerify = document.getElementById('btn-androidtv-pin-verify');
+  let androidTvPaired = false;
+
   const btnSave = document.getElementById('btn-setup-save');
   const btnDeleteDevice = document.getElementById('btn-setup-delete-device');
 
@@ -97,6 +107,7 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
   const normalizeKind = (kind) => {
     if (kind === 'lg_webos') return 'lg_webos';
     if (kind === 'fire_tv') return 'fire_tv';
+    if (kind === 'android_tv') return 'android_tv';
     return 'roku_ecp';
   };
 
@@ -136,6 +147,8 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
     btnKindFireTv?.setAttribute('aria-pressed', String(manualKind === 'fire_tv'));
     btnKindWebOs?.classList.toggle('is-active', manualKind === 'lg_webos');
     btnKindWebOs?.setAttribute('aria-pressed', String(manualKind === 'lg_webos'));
+    btnKindAndroidTv?.classList.toggle('is-active', manualKind === 'android_tv');
+    btnKindAndroidTv?.setAttribute('aria-pressed', String(manualKind === 'android_tv'));
   };
 
   btnKindRoku?.addEventListener('click', () => {
@@ -149,6 +162,67 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
   btnKindWebOs?.addEventListener('click', () => {
     haptic(8);
     setManualKind('lg_webos');
+  });
+  btnKindAndroidTv?.addEventListener('click', () => {
+    haptic(8);
+    setManualKind('android_tv');
+  });
+
+  const setAndroidTvStatus = (ok, label) => {
+    androidTvPaired = ok;
+    if (!androidTvStatusPill) return;
+    androidTvStatusPill.textContent = label;
+    androidTvStatusPill.className = `ecp-pill ${ok ? 'ecp-pill--ok' : 'ecp-pill--warn'}`;
+  };
+
+  const requestAndroidTvPin = async (ip, { silent = false } = {}) => {
+    if (!ip) return;
+    if (btnAndroidTvPinStart) btnAndroidTvPinStart.disabled = true;
+    setAndroidTvStatus(false, 'Enviando…');
+    try {
+      await transport.startAndroidTvPair(ip);
+      setAndroidTvStatus(false, 'Código en TV');
+      if (androidTvHint) {
+        androidTvHint.textContent = 'Mira tu TV y escribe los 6 caracteres (0–9, A–F) que aparecieron en pantalla.';
+      }
+      if (!silent) showToast('Código mostrado en tu Android TV / Izzi TV');
+      androidTvPinInput?.focus();
+    } catch (err) {
+      setAndroidTvStatus(false, 'Error');
+      if (!silent) onRcaError(err);
+    } finally {
+      if (btnAndroidTvPinStart) btnAndroidTvPinStart.disabled = false;
+    }
+  };
+
+  btnAndroidTvPinStart?.addEventListener('click', () => {
+    const ip = ipInput?.value.trim();
+    if (ip) requestAndroidTvPin(ip);
+  });
+
+  btnAndroidTvPinVerify?.addEventListener('click', async () => {
+    const ip = ipInput?.value.trim();
+    const pin = (androidTvPinInput?.value || '').trim().toUpperCase();
+    if (!ip || pin.length !== 6) {
+      showToast('Escribe los 6 caracteres del código en tu TV', { error: true });
+      return;
+    }
+    if (btnAndroidTvPinVerify) btnAndroidTvPinVerify.disabled = true;
+    setAndroidTvStatus(false, 'Verificando…');
+    try {
+      await transport.verifyAndroidTvPair(ip, pin, deviceIdInput?.value.trim() || null);
+      setAndroidTvStatus(true, 'Vinculado ✓');
+      if (androidTvHint) {
+        androidTvHint.textContent = '¡Android TV / Izzi TV vinculado! Pulsa "Guardar TV ✓" para empezar a controlarlo.';
+      }
+      haptic([10, 25, 10]);
+      showToast('¡Android TV vinculado correctamente!');
+    } catch (err) {
+      setAndroidTvStatus(false, 'Código inválido');
+      onRcaError(err);
+    } finally {
+      if (btnAndroidTvPinVerify) btnAndroidTvPinVerify.disabled = false;
+    }
   });
 
   const setPinStatus = (ok, label) => {
@@ -208,22 +282,37 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
     const kind = normalizeKind(deviceKindInput?.value);
     const isWebOs = kind === 'lg_webos';
     const isFireTv = kind === 'fire_tv';
+    const isAndroidTv = kind === 'android_tv';
     if (selectedDot) {
       selectedDot.dataset.kind = kind;
       selectedDot.classList.toggle('wizard-brand-dot--webos', isWebOs);
-      selectedDot.textContent = isWebOs ? '✨' : isFireTv ? '🔥' : '📺';
+      selectedDot.textContent = isWebOs ? '✨' : isAndroidTv ? '🤖' : isFireTv ? '🔥' : '📺';
     }
     if (selectedName) {
       selectedName.textContent =
-        friendlyInput?.value || (isWebOs ? 'LG webOS TV' : isFireTv ? 'Amazon Fire TV Stick' : 'Roku TV');
+        friendlyInput?.value ||
+        (isWebOs
+          ? 'LG webOS TV'
+          : isAndroidTv
+            ? 'Android TV / Izzi TV'
+            : isFireTv
+              ? 'Amazon Fire TV Stick'
+              : 'Roku TV');
     }
     if (selectedMeta) {
-      const brandLabel = isWebOs ? 'LG webOS' : isFireTv ? 'Fire TV' : 'Roku TV';
+      const brandLabel = isWebOs
+        ? 'LG webOS'
+        : isAndroidTv
+          ? 'Android TV'
+          : isFireTv
+            ? 'Fire TV'
+            : 'Roku TV';
       selectedMeta.textContent = `${brandLabel} · ${ipInput?.value || ''}`;
     }
     if (fireTvSection) fireTvSection.hidden = !isFireTv;
     if (fireTvAdbWrap) fireTvAdbWrap.hidden = !isFireTv;
     if (webOsCard) webOsCard.hidden = !isWebOs;
+    if (androidTvCard) androidTvCard.hidden = !isAndroidTv;
     if (macLabel) macLabel.textContent = isFireTv ? 'MAC Wi-Fi (opcional)' : 'MAC Wi-Fi (WoWLAN)';
   };
 
@@ -527,6 +616,15 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
           webOsHint.innerHTML = 'Mira tu TV LG y pulsa <strong>Aceptar</strong> con tu control remoto…';
         }
       }
+    } else if (kind === 'android_tv') {
+      const alreadyPaired = Boolean(matchedExisting?.androidtv_config?.paired) || dev.requires_pin === false;
+      setAndroidTvStatus(alreadyPaired, alreadyPaired ? 'Vinculado ✓' : 'Pendiente');
+      if (androidTvPinInput) androidTvPinInput.value = '';
+      if (androidTvHint) {
+        androidTvHint.textContent = alreadyPaired
+          ? 'Este Android TV / Izzi TV ya está vinculado. Puedes cambiar su habitación o volver a vincularlo.'
+          : 'Pulsa "📺 Mostrar código" para ver el código de 6 caracteres en tu pantalla.';
+      }
     }
 
     syncRoomChips();
@@ -538,6 +636,8 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
       requestFireTvPin(dev.ip, { silent: true });
     } else if (kind === 'lg_webos' && !isWebOsDeviceAlreadyPaired(dev, matchedExisting) && dev.ip) {
       startWebOsPromptPairing(dev.ip, { silent: true });
+    } else if (kind === 'android_tv' && !androidTvPaired && dev.ip) {
+      requestAndroidTvPin(dev.ip, { silent: true });
     }
   };
 
@@ -555,6 +655,7 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
       const kind = normalizeKind(dev.kind);
       const isWebOs = kind === 'lg_webos';
       const isFireTv = kind === 'fire_tv';
+      const isAndroidTv = kind === 'android_tv';
       const matchedExisting = dev.already_configured_id
         ? existingList.find((d) => d.id === dev.already_configured_id && d.kind === kind)
         : null;
@@ -568,15 +669,23 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
       if (isWebOs) {
         const paired = isWebOsDeviceAlreadyPaired(dev, matchedExisting);
         badgeText = paired ? 'LG webOS · Vinculada' : 'LG webOS · Toca para vincular';
+      } else if (isAndroidTv) {
+        badgeText = dev.requires_pin ? 'Android TV · Código en pantalla' : 'Android TV · Vinculado';
       } else if (isFireTv) {
         badgeText = dev.requires_pin ? 'Fire TV · PIN en pantalla' : 'Fire TV · Vinculado';
       } else {
         badgeText = dev.ecp_permissive ? 'Roku TV · Lista' : 'Roku TV · Revisar permisos';
       }
 
-      const brandIcon = isWebOs ? '✨' : isFireTv ? '🔥' : '📺';
+      const brandIcon = isWebOs ? '✨' : isAndroidTv ? '🤖' : isFireTv ? '🔥' : '📺';
       const brandDotClass = isWebOs ? 'wizard-brand-dot wizard-brand-dot--webos' : 'wizard-brand-dot';
-      const fallbackName = isWebOs ? 'LG webOS TV' : isFireTv ? 'Amazon Fire TV Stick' : 'Roku TV';
+      const fallbackName = isWebOs
+        ? 'LG webOS TV'
+        : isAndroidTv
+          ? 'Android TV / Izzi TV'
+          : isFireTv
+            ? 'Amazon Fire TV Stick'
+            : 'Roku TV';
 
       card.innerHTML = `
         <div class="wizard-tv-card__left">
@@ -613,9 +722,11 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
         const fallbackName =
           manualKind === 'lg_webos'
             ? 'LG webOS TV'
-            : manualKind === 'fire_tv'
-              ? 'Amazon Fire TV Stick'
-              : 'Roku TV';
+            : manualKind === 'android_tv'
+              ? 'Android TV / Izzi TV'
+              : manualKind === 'fire_tv'
+                ? 'Amazon Fire TV Stick'
+                : 'Roku TV';
         enterStep2WithDevice({
           kind: manualKind,
           ip: manualIp,
@@ -805,6 +916,12 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
       if (pairedWebOsSwVersion) {
         payload.webos_config.sw_version = pairedWebOsSwVersion;
       }
+    } else if (kind === 'android_tv') {
+      payload.androidtv_config = {
+        paired: Boolean(androidTvPaired),
+        control_port: 6466,
+        pairing_port: 6467,
+      };
     }
 
     if (btnSave) btnSave.disabled = true;

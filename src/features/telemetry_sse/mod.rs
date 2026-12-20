@@ -558,6 +558,47 @@ async fn poll_once(
                         }
                     }
                 }
+                DeviceKind::AndroidTv => {
+                    let started = std::time::Instant::now();
+                    let live = state.androidtv.live_state(ip).await;
+                    let cast_ok = state.androidtv.probe_cast_info(ip).await.is_some();
+                    let rtt = started.elapsed().as_millis() as u64;
+                    let mut reg = state.registry.write().await;
+                    if let Some(d) = reg.get_mut(&dev.id) {
+                        d.online = live.connected || cast_ok;
+                        if d.online {
+                            d.last_rtt_ms = Some(rtt);
+                            d.last_seen_at = Some(Utc::now().to_rfc3339());
+                            d.power_mode = if live.powered_on || cast_ok {
+                                PowerMode::PowerOn
+                            } else {
+                                PowerMode::DisplayOff
+                            };
+                        } else {
+                            d.power_mode = PowerMode::DisplayOff;
+                        }
+                        if let (Some(lvl), Some(max)) = (live.volume_level, live.volume_max) {
+                            if max > 0 {
+                                let pct = ((lvl * 100) / max).min(100) as u8;
+                                d.audio = Some(AudioState {
+                                    volume: pct,
+                                    muted: live.muted.unwrap_or(false),
+                                    audio_device_name: None,
+                                    global_muted: live.muted,
+                                });
+                            }
+                        }
+                        if let Some(pkg) = live.current_package {
+                            d.active_app = Some(ActiveApp {
+                                id: Some(pkg.clone()),
+                                name: pkg,
+                                kind: Some(AppKind::App),
+                                app_type: Some("appl".to_string()),
+                                ui_location: None,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -654,6 +695,7 @@ pub async fn build_state_payload(state: &AppState) -> Value {
                 "webos_ssap_ws".to_string()
             }
         }
+        DeviceKind::AndroidTv => "androidtv_remote2".to_string(),
     };
     let tv_name = dev
         .friendly_name
@@ -667,6 +709,7 @@ pub async fn build_state_payload(state: &AppState) -> Value {
             DeviceKind::RokuEcp => "Hisense Roku TV 40H4+".to_string(),
             DeviceKind::FireTv => "Fire TV Stick".to_string(),
             DeviceKind::LgWebOs => "LG webOS TV".to_string(),
+            DeviceKind::AndroidTv => "Android TV".to_string(),
         });
 
     let active_app = dev.active_app.as_ref().map(|app| {
@@ -680,6 +723,10 @@ pub async fn build_state_payload(state: &AppState) -> Value {
                 .id
                 .as_deref()
                 .is_some_and(|id| id.eq_ignore_ascii_case("com.webos.app.home")),
+            DeviceKind::AndroidTv => app
+                .id
+                .as_deref()
+                .is_some_and(|id| id.contains("tvlauncher") || id.contains("launcher")),
         };
         let is_dtv = match dev.kind {
             DeviceKind::RokuEcp => app
@@ -690,7 +737,7 @@ pub async fn build_state_payload(state: &AppState) -> Value {
                 .id
                 .as_deref()
                 .is_some_and(|id| id.eq_ignore_ascii_case("com.webos.app.livetv")),
-            DeviceKind::FireTv => false,
+            DeviceKind::FireTv | DeviceKind::AndroidTv => false,
         };
         json!({
             "id": app.id,

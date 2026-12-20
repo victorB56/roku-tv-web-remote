@@ -18,8 +18,9 @@ use crate::features::telemetry_sse::{
 };
 use crate::shared::domain::rca::{AppError, DiagnosticIncident};
 use crate::shared::domain::tv_identity::{
-    slugify_device_id, DeviceInfo, DeviceKind, DiscoveryMethod, EcpSettingMode, FireTvConfig,
-    FireTvProtocolMode, LgWebOsConfig, LgWebOsPairingType, MacAddress, PowerMode, PrivateIpv4,
+    slugify_device_id, AndroidTvConfig, DeviceInfo, DeviceKind, DiscoveryMethod, EcpSettingMode,
+    FireTvConfig, FireTvProtocolMode, LgWebOsConfig, LgWebOsPairingType, MacAddress, PowerMode,
+    PrivateIpv4,
 };
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -37,6 +38,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/devices/firetv/adb/connect", post(post_firetv_adb_connect))
         .route("/api/devices/webos/pair/start", post(post_webos_pair_start))
         .route("/api/devices/webos/pair/pin", post(post_webos_pair_pin))
+        .route("/api/devices/androidtv/pair/start", post(post_androidtv_pair_start))
+        .route("/api/devices/androidtv/pair/verify", post(post_androidtv_pair_verify))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -221,6 +224,7 @@ async fn get_lan_info(State(state): State<Arc<AppState>>) -> Json<LanInfoRespons
                     DeviceKind::RokuEcp => "Hisense Roku TV 40H4+".to_string(),
                     DeviceKind::FireTv => "Fire TV Stick".to_string(),
                     DeviceKind::LgWebOs => "LG webOS TV".to_string(),
+                    DeviceKind::AndroidTv => "Android TV".to_string(),
                 })
         })
         .or_else(|| Some("Hisense Roku TV 40H4+".to_string()));
@@ -751,6 +755,7 @@ async fn post_discover(
         match dev.kind {
             DeviceKind::FireTv => return discover_fire_tv(&state, dev).await,
             DeviceKind::LgWebOs => return discover_webos(&state, dev).await,
+            DeviceKind::AndroidTv => return discover_androidtv(&state, dev).await,
             DeviceKind::RokuEcp => {}
         }
     }
@@ -1465,6 +1470,7 @@ async fn finalize_roku_discovery(
                 configured: false,
                 firetv_config: None,
                 webos_config: None,
+                androidtv_config: None,
                 favorites: Vec::new(),
                 hidden_apps: Vec::new(),
                 app_order: Vec::new(),
@@ -1568,6 +1574,8 @@ pub struct SetupSaveRequest {
     pub firetv_config: Option<FireTvConfig>,
     #[serde(default)]
     pub webos_config: Option<LgWebOsConfig>,
+    #[serde(default)]
+    pub androidtv_config: Option<AndroidTvConfig>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1654,16 +1662,20 @@ async fn post_setup_scan(
     let mut webos_descs = Vec::new();
     let mut firetv_port_hits: Vec<(PrivateIpv4, u16)> = Vec::new();
     let mut webos_port_hits: Vec<(PrivateIpv4, u16)> = Vec::new();
+    let mut androidtv_port_hits: Vec<(PrivateIpv4, u16)> = Vec::new();
 
     if let Some(raw_ip) = manual_ip {
         let parsed = PrivateIpv4::parse(&raw_ip)?;
         push_roku(parsed);
-        let (webos_probe, ftv_reachable) = tokio::join!(
+        let (webos_probe, ftv_reachable, atv_cast) = tokio::join!(
             state.webos.probe_port(parsed, 500),
             state.firetv.probe_reachable(parsed, 500),
+            state.androidtv.probe_cast_info(parsed),
         );
         if let Some((port, _use_ssl)) = webos_probe {
             webos_port_hits.push((parsed, port));
+        } else if atv_cast.is_some() {
+            androidtv_port_hits.push((parsed, 6466));
         } else if ftv_reachable {
             firetv_port_hits.push((parsed, 8080));
         }
@@ -1680,6 +1692,14 @@ async fn post_setup_scan(
                             .map(|c| c.port)
                             .unwrap_or(3001);
                         webos_port_hits.push((ip, p));
+                    }
+                    DeviceKind::AndroidTv => {
+                        let p = dev
+                            .androidtv_config
+                            .as_ref()
+                            .map(|c| c.control_port)
+                            .unwrap_or(6466);
+                        androidtv_port_hits.push((ip, p));
                     }
                 }
             }
@@ -1713,12 +1733,13 @@ async fn post_setup_scan(
         }
 
         if let Some(base_ip) = local_lan.and_then(|ip| PrivateIpv4::new(ip).ok()) {
-            let (ecp_scan, ftv_scan, webos_scan) = tokio::join!(
+            let (ecp_scan, ftv_scan, webos_scan, atv_scan) = tokio::join!(
                 state.lan.scan_subnet_ecp(base_ip, 350),
                 state
                     .lan
                     .scan_subnet_ports(base_ip, &[8009, 8080, 5555], 350),
                 state.lan.scan_subnet_ports(base_ip, &[3001, 3000], 350),
+                state.lan.scan_subnet_ports(base_ip, &[6466], 350),
             );
             if let Ok(scan_ips) = ecp_scan {
                 for ip in scan_ips {
@@ -1730,6 +1751,9 @@ async fn post_setup_scan(
             }
             if let Ok(hits) = webos_scan {
                 webos_port_hits.extend(hits);
+            }
+            if let Ok(hits) = atv_scan {
+                androidtv_port_hits.extend(hits);
             }
         }
     }
@@ -1901,7 +1925,59 @@ async fn post_setup_scan(
         });
     }
 
-    // 3. Collect Fire TV candidates (SSDP DIAL + port hits excluding confirmed Roku TVs, LG webOS TVs & non-Amazon DIAL hosts)
+    // 3. Collect Android TV / Google TV / Izzi TV candidates FIRST so :8009 Cast doesn't get misclassified as Fire TV
+    let mut seen_atv_ips = HashSet::new();
+    for (ip, _port) in androidtv_port_hits {
+        if roku_ips.contains(&ip) || webos_ips.contains(&ip) || !seen_atv_ips.insert(ip) {
+            continue;
+        }
+        let started = Instant::now();
+        let cast_info = state.androidtv.probe_cast_info(ip).await;
+        let rtt_ms = started.elapsed().as_millis() as u64;
+        let mac = state
+            .lan
+            .arp_lookup_by_ip(ip)
+            .await
+            .ok()
+            .flatten()
+            .map(|m| m.to_string());
+        let already_configured_id = find_existing_id(DeviceKind::AndroidTv, ip, "");
+        let requires_pin = existing_devices
+            .iter()
+            .find(|d| Some(&d.id) == already_configured_id.as_ref())
+            .and_then(|d| d.androidtv_config.as_ref())
+            .map(|c| !c.paired)
+            .unwrap_or(true);
+        let friendly_name = cast_info
+            .as_ref()
+            .and_then(|c| c.name.clone())
+            .map(|n| format!("Android TV ({n})"))
+            .unwrap_or_else(|| "Android TV / Izzi TV".to_string());
+        let model_name = cast_info
+            .as_ref()
+            .and_then(|c| c.cast_build.clone())
+            .map(|_| "Android TV Remote v2".to_string())
+            .unwrap_or_else(|| "Android TV".to_string());
+        devices.push(SetupScannedDevice {
+            kind: DeviceKind::AndroidTv,
+            ip: ip.to_string(),
+            friendly_name,
+            model_name,
+            serial: String::new(),
+            mac,
+            power_mode: "PowerOn".to_string(),
+            ecp_mode: Some("androidtv_remote2".to_string()),
+            ecp_permissive: true,
+            supports_wowlan: true,
+            requires_pin,
+            adb_port_open: false,
+            already_configured_id,
+            rtt_ms,
+            webos_config: None,
+        });
+    }
+
+    // 4. Collect Fire TV candidates (SSDP DIAL + port hits excluding confirmed Roku TVs, LG webOS TVs, Android TVs & non-Amazon DIAL hosts)
     let mut seen_firetv_ips = HashSet::new();
     let mut non_amazon_dial_ips = HashSet::new();
     let adb_open_ips: HashSet<PrivateIpv4> = firetv_port_hits
@@ -1911,7 +1987,10 @@ async fn post_setup_scan(
         .collect();
 
     for desc in dial_descs {
-        if roku_ips.contains(&desc.ip) || webos_ips.contains(&desc.ip) {
+        if roku_ips.contains(&desc.ip)
+            || webos_ips.contains(&desc.ip)
+            || seen_atv_ips.contains(&desc.ip)
+        {
             continue;
         }
         if !desc.is_amazon_fire_tv() {
@@ -1951,7 +2030,11 @@ async fn post_setup_scan(
     }
 
     for (ip, port) in firetv_port_hits {
-        if roku_ips.contains(&ip) || webos_ips.contains(&ip) || non_amazon_dial_ips.contains(&ip) {
+        if roku_ips.contains(&ip)
+            || webos_ips.contains(&ip)
+            || seen_atv_ips.contains(&ip)
+            || non_amazon_dial_ips.contains(&ip)
+        {
             continue;
         }
         let already_configured_id = find_existing_id(DeviceKind::FireTv, ip, "");
@@ -2001,6 +2084,143 @@ async fn post_setup_scan(
     }
 
     Ok(Json(SetupScanResponse { devices }))
+}
+
+#[derive(Debug, Deserialize)]
+struct AndroidTvPairStartRequest {
+    ip: String,
+    #[serde(default)]
+    pairing_port: Option<u16>,
+}
+
+#[derive(Debug, Serialize)]
+struct AndroidTvPairStartResponse {
+    ok: bool,
+    awaiting_pin: bool,
+    server_name: Option<String>,
+}
+
+async fn post_androidtv_pair_start(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AndroidTvPairStartRequest>,
+) -> Result<Json<AndroidTvPairStartResponse>, AppError> {
+    let ip = PrivateIpv4::parse(req.ip.trim())?;
+    let port = req.pairing_port.unwrap_or(6467);
+    let server_name = state.androidtv.start_pairing(ip, port).await?;
+    Ok(Json(AndroidTvPairStartResponse {
+        ok: true,
+        awaiting_pin: true,
+        server_name,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct AndroidTvPairVerifyRequest {
+    ip: String,
+    pin: String,
+    #[serde(default)]
+    device_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct AndroidTvPairVerifyResponse {
+    ok: bool,
+    paired: bool,
+    server_name: Option<String>,
+}
+
+async fn post_androidtv_pair_verify(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AndroidTvPairVerifyRequest>,
+) -> Result<Json<AndroidTvPairVerifyResponse>, AppError> {
+    let ip = PrivateIpv4::parse(req.ip.trim())?;
+    let server_name = state.androidtv.verify_pin(ip, req.pin.trim()).await?;
+
+    let mut updated = false;
+    {
+        let mut reg = state.registry.write().await;
+        let dev_opt = if let Some(ref dev_id) = req.device_id {
+            reg.get_mut(dev_id)
+                .filter(|d| d.kind == DeviceKind::AndroidTv)
+        } else {
+            reg.devices
+                .iter_mut()
+                .find(|d| d.kind == DeviceKind::AndroidTv && d.ip == Some(ip))
+        };
+        if let Some(dev) = dev_opt {
+            let cfg = dev
+                .androidtv_config
+                .get_or_insert_with(AndroidTvConfig::default);
+            cfg.paired = true;
+            dev.online = true;
+            dev.power_mode = PowerMode::PowerOn;
+            dev.updated_at = Utc::now().to_rfc3339();
+            updated = true;
+        }
+    }
+    if updated {
+        let _ = state.persist_registry().await;
+        let state_payload = build_state_payload(&state).await;
+        state.emit_sse("state", state_payload);
+    }
+
+    Ok(Json(AndroidTvPairVerifyResponse {
+        ok: true,
+        paired: true,
+        server_name,
+    }))
+}
+
+async fn discover_androidtv(
+    state: &Arc<AppState>,
+    dev: &DeviceRuntimeState,
+) -> Result<Json<DiscoverResponse>, AppError> {
+    let Some(ip) = dev.ip else {
+        return Ok(Json(DiscoverResponse {
+            found: false,
+            ip: None,
+            method: DiscoveryMethod::Unknown,
+            rtt_ms: None,
+            device: None,
+        }));
+    };
+    let started = Instant::now();
+    let cast = state.androidtv.probe_cast_info(ip).await;
+    let rtt_ms = started.elapsed().as_millis() as u64;
+    let found = cast.is_some();
+    if found {
+        let mut reg = state.registry.write().await;
+        if let Some(d) = reg.get_mut(&dev.id) {
+            d.online = true;
+            d.power_mode = PowerMode::PowerOn;
+            d.last_rtt_ms = Some(rtt_ms);
+            d.last_seen_at = Some(Utc::now().to_rfc3339());
+        }
+    }
+    Ok(Json(DiscoverResponse {
+        found,
+        ip: Some(ip.to_string()),
+        method: DiscoveryMethod::CachedIp,
+        rtt_ms: Some(rtt_ms),
+        device: if found {
+            Some(DiscoverDeviceDto {
+                name: dev
+                    .friendly_name
+                    .clone()
+                    .unwrap_or_else(|| "Android TV".to_string()),
+                model: dev
+                    .model_name
+                    .clone()
+                    .unwrap_or_else(|| "Android TV Remote v2".to_string()),
+                serial: dev.serial.clone().unwrap_or_default(),
+                mac: dev.mac.map(|m| m.to_string()),
+                power_mode: "PowerOn".to_string(),
+                ecp_mode: "androidtv_remote2".to_string(),
+            })
+        } else {
+            None
+        },
+    }))
 }
 
 async fn post_setup_save(
@@ -2063,7 +2283,9 @@ async fn post_setup_save(
         None
     };
 
-    let arp_mac_fallback = if parsed_mac.is_none() && req.kind == DeviceKind::LgWebOs {
+    let arp_mac_fallback = if parsed_mac.is_none()
+        && (req.kind == DeviceKind::LgWebOs || req.kind == DeviceKind::AndroidTv)
+    {
         state.lan.arp_lookup_by_ip(ip).await.ok().flatten()
     } else {
         None
@@ -2095,6 +2317,7 @@ async fn post_setup_save(
             DeviceKind::RokuEcp => Some("Roku TV".to_string()),
             DeviceKind::FireTv => Some("Fire TV Stick".to_string()),
             DeviceKind::LgWebOs => Some("LG webOS TV".to_string()),
+            DeviceKind::AndroidTv => Some("Android TV".to_string()),
         });
     let final_model = req
         .model_name
@@ -2235,12 +2458,41 @@ async fn post_setup_save(
             None
         };
 
-        let online = live_roku.is_some() || live_ftv_status.is_some() || live_webos_port.is_some();
+        let merged_androidtv_cfg = if req.kind == DeviceKind::AndroidTv {
+            let prev_cfg = existing_prev
+                .as_ref()
+                .and_then(|p| p.androidtv_config.as_ref());
+            let mut cfg = req
+                .androidtv_config
+                .clone()
+                .unwrap_or_else(|| prev_cfg.cloned().unwrap_or_default());
+            if !cfg.paired {
+                if let Some(p) = prev_cfg {
+                    if p.paired {
+                        cfg.paired = true;
+                    }
+                }
+            }
+            if cfg.cast_build.is_none() {
+                cfg.cast_build = prev_cfg.and_then(|p| p.cast_build.clone());
+            }
+            Some(cfg)
+        } else {
+            None
+        };
+
+        let online = live_roku.is_some()
+            || live_ftv_status.is_some()
+            || live_webos_port.is_some()
+            || req.kind == DeviceKind::AndroidTv;
         let power_mode = live_roku
             .as_ref()
             .map(|d| d.power_mode.clone())
             .unwrap_or_else(|| {
-                if live_ftv_status.is_some() || live_webos_port.is_some() {
+                if live_ftv_status.is_some()
+                    || live_webos_port.is_some()
+                    || req.kind == DeviceKind::AndroidTv
+                {
                     PowerMode::PowerOn
                 } else {
                     PowerMode::Unknown("unknown".to_string())
@@ -2259,6 +2511,7 @@ async fn post_setup_save(
             configured: true,
             firetv_config: merged_firetv_cfg,
             webos_config: merged_webos_cfg,
+            androidtv_config: merged_androidtv_cfg,
             favorites: existing_prev
                 .as_ref()
                 .map(|p| p.favorites.clone())

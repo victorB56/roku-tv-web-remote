@@ -7,6 +7,7 @@ use crate::shared::domain::audio_plan::AudioState;
 use crate::shared::domain::catalog::{ActiveApp, AppInfo, TvChannel};
 use crate::shared::domain::macros::MacroDefinition;
 use crate::shared::domain::rca::{AppError, DiagnosticIncident};
+use crate::shared::domain::remote_keys::RemoteKey;
 use crate::shared::domain::tv_identity::{
     DeviceInfo, LgWebOsConfig, LgWebOsPairingType, MacAddress, PersistedDevice,
     PersistedDevicesFile, PowerMode, PrivateIpv4,
@@ -1103,6 +1104,68 @@ pub trait StoragePort: Send + Sync {
     async fn get_cached_icon(&self, app_id: &str) -> Result<Option<IconAsset>, AppError>;
     async fn put_cached_icon(&self, app_id: &str, icon: &IconAsset) -> Result<(), AppError>;
     async fn icon_cache_count(&self) -> usize;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AndroidTvCastInfo {
+    pub name: Option<String>,
+    pub cast_build: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AndroidTvLiveState {
+    pub connected: bool,
+    pub powered_on: bool,
+    pub volume_level: Option<u32>,
+    pub volume_max: Option<u32>,
+    pub muted: Option<bool>,
+    pub current_package: Option<String>,
+}
+
+#[async_trait]
+pub trait AndroidTvGateway: Send + Sync {
+    async fn probe_cast_info(&self, ip: PrivateIpv4) -> Option<AndroidTvCastInfo>;
+    async fn start_pairing(
+        &self,
+        ip: PrivateIpv4,
+        pairing_port: u16,
+    ) -> Result<Option<String>, AppError>;
+    async fn verify_pin(
+        &self,
+        ip: PrivateIpv4,
+        hex_pin: &str,
+    ) -> Result<Option<String>, AppError>;
+    async fn send_key(
+        &self,
+        ip: PrivateIpv4,
+        control_port: u16,
+        key: RemoteKey,
+    ) -> Result<(), AppError>;
+    async fn key_down(
+        &self,
+        ip: PrivateIpv4,
+        control_port: u16,
+        key: RemoteKey,
+    ) -> Result<(), AppError>;
+    async fn key_up(
+        &self,
+        ip: PrivateIpv4,
+        control_port: u16,
+        key: RemoteKey,
+    ) -> Result<(), AppError>;
+    async fn launch_app_link(
+        &self,
+        ip: PrivateIpv4,
+        control_port: u16,
+        app_link: &str,
+    ) -> Result<(), AppError>;
+    async fn send_text(
+        &self,
+        ip: PrivateIpv4,
+        control_port: u16,
+        text: &str,
+    ) -> Result<(), AppError>;
+    async fn live_state(&self, ip: PrivateIpv4) -> AndroidTvLiveState;
 }
 
 pub trait DiagnosticsPort: Send + Sync {

@@ -143,6 +143,25 @@ pub async fn send_keypress_to_device(
         }
         DeviceKind::FireTv => send_firetv_keypress(state, dev, ip, key).await,
         DeviceKind::LgWebOs => send_webos_keypress(state, dev, ip, key).await,
+        DeviceKind::AndroidTv => {
+            let port = require_androidtv_port(state, dev)?;
+            state.androidtv.send_key(ip, port, key).await
+        }
+    }
+}
+
+fn require_androidtv_port(state: &AppState, dev: &DeviceRuntimeState) -> Result<u16, AppError> {
+    match dev.androidtv_config.as_ref() {
+        Some(cfg) if cfg.paired => Ok(cfg.control_port),
+        _ => {
+            let inc = DiagnosticIncident::androidtv_pairing_required(format!(
+                "El dispositivo Android TV '{}' requiere vinculación por código de 6 caracteres.",
+                dev.id
+            ))
+            .with_device_room(dev.room.clone());
+            state.record_and_emit_rca(inc.clone());
+            Err(inc.into())
+        }
     }
 }
 
@@ -453,6 +472,10 @@ async fn send_keyup_to_device(
             // LG webOS key-hold is driven by the cancellable repeat task; cancelling the token stops it cleanly.
             Ok(())
         }
+        DeviceKind::AndroidTv => {
+            let port = require_androidtv_port(state, dev)?;
+            state.androidtv.key_up(ip, port, key).await
+        }
     }
 }
 
@@ -529,6 +552,10 @@ async fn post_keydown(
         }
         DeviceKind::LgWebOs => {
             send_webos_keypress(&state, &dev, ip, key).await?;
+        }
+        DeviceKind::AndroidTv => {
+            let port = require_androidtv_port(&state, &dev)?;
+            state.androidtv.key_down(ip, port, key).await?;
         }
     }
 
@@ -655,6 +682,7 @@ fn validate_webos_pointer_device(
             DeviceKind::RokuEcp => "Roku TV",
             DeviceKind::FireTv => "Fire TV Stick",
             DeviceKind::LgWebOs => "LG webOS TV",
+            DeviceKind::AndroidTv => "Android TV",
         };
         let inc = DiagnosticIncident::feature_unsupported_for_device(
             "Cursor Magic Remote (puntero)",
@@ -820,6 +848,16 @@ async fn post_text(
                 chars_sent: char_count,
             }))
         }
+        DeviceKind::AndroidTv => {
+            let port = require_androidtv_port(&state, &dev)?;
+            let char_count = req.text.chars().count();
+            state.androidtv.send_text(ip, port, &req.text).await?;
+            state.notify_user_activity();
+            Ok(Json(TextResponse {
+                ok: true,
+                chars_sent: char_count,
+            }))
+        }
     }
 }
 
@@ -902,6 +940,13 @@ async fn post_search(
                 return Err(err);
             }
             let _ = state.webos.send_enter_key(ip, cfg).await;
+        }
+        DeviceKind::AndroidTv => {
+            let port = require_androidtv_port(&state, &dev)?;
+            let _ = state.androidtv.send_key(ip, port, RemoteKey::Search).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            state.androidtv.send_text(ip, port, &search_query).await?;
+            let _ = state.androidtv.send_key(ip, port, RemoteKey::Enter).await;
         }
     }
 

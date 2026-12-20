@@ -215,13 +215,22 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
       const badge = document.createElement('span');
       const isWebOs = dev.kind === 'lg_webos';
       const isFireTv = dev.kind === 'fire_tv';
+      const isAndroidTv = dev.kind === 'android_tv';
       const badgeMod = isWebOs
         ? 'device-switcher__kind-badge--webos'
-        : isFireTv
-          ? 'device-switcher__kind-badge--firetv'
-          : 'device-switcher__kind-badge--roku';
+        : isAndroidTv
+          ? 'device-switcher__kind-badge--androidtv'
+          : isFireTv
+            ? 'device-switcher__kind-badge--firetv'
+            : 'device-switcher__kind-badge--roku';
       badge.className = `device-switcher__kind-badge ${badgeMod}`;
-      badge.textContent = isWebOs ? 'LG webOS' : isFireTv ? 'Fire TV' : 'Roku';
+      badge.textContent = isWebOs
+        ? 'LG webOS'
+        : isAndroidTv
+          ? 'Android TV'
+          : isFireTv
+            ? 'Fire TV'
+            : 'Roku';
 
       btn.append(main, badge);
       btn.addEventListener('click', async () => {
@@ -290,6 +299,7 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
         const isActive = dev.id === active_device_id;
         const isWebOs = dev.kind === 'lg_webos';
         const isFireTv = dev.kind === 'fire_tv';
+        const isAndroidTv = dev.kind === 'android_tv';
         const pill = document.createElement('button');
         pill.type = 'button';
         pill.className = `quick-device-pill${isActive ? ' is-active' : ''}`;
@@ -310,11 +320,19 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
         const tag = document.createElement('span');
         const tagMod = isWebOs
           ? 'quick-device-pill__tag--webos'
-          : isFireTv
-            ? 'quick-device-pill__tag--firetv'
-            : 'quick-device-pill__tag--roku';
+          : isAndroidTv
+            ? 'quick-device-pill__tag--androidtv'
+            : isFireTv
+              ? 'quick-device-pill__tag--firetv'
+              : 'quick-device-pill__tag--roku';
         tag.className = `quick-device-pill__tag ${tagMod}`;
-        tag.textContent = isWebOs ? 'LG webOS' : isFireTv ? 'Fire TV' : 'Roku';
+        tag.textContent = isWebOs
+          ? 'LG webOS'
+          : isAndroidTv
+            ? 'Android TV'
+            : isFireTv
+              ? 'Fire TV'
+              : 'Roku';
 
         pill.append(dot, label, tag);
         pill.addEventListener('click', async () => {
@@ -359,8 +377,9 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
     const caps = tv.capabilities || {};
     const isCecPower = Boolean(caps.supports_hdmi_cec_power);
     const isWebOs = tv.device_kind === 'lg_webos';
-    const isFireTvTheme = !isWebOs && (tv.device_kind === 'fire_tv' || isCecPower);
-    const theme = isWebOs ? 'webos' : isFireTvTheme ? 'firetv' : 'roku';
+    const isAndroidTv = tv.device_kind === 'android_tv';
+    const isFireTvTheme = !isWebOs && !isAndroidTv && (tv.device_kind === 'fire_tv' || isCecPower);
+    const theme = isWebOs ? 'webos' : isAndroidTv ? 'androidtv' : isFireTvTheme ? 'firetv' : 'roku';
     document.documentElement.dataset.deviceTheme = theme;
 
     const btnPlayPause = document.getElementById('btn-media-playpause');
@@ -369,6 +388,11 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
     if (btnPlayPause) btnPlayPause.hidden = isWebOs;
     if (btnPlayOnly) btnPlayOnly.hidden = !isWebOs;
     if (btnPauseOnly) btnPauseOnly.hidden = !isWebOs;
+
+    const channelsCard = document.getElementById('remote-channels-card');
+    if (channelsCard) {
+      channelsCard.hidden = caps.supports_atsc_channels === false;
+    }
     const on = isTvOn();
 
     let dotState = 'connecting';
@@ -416,9 +440,11 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
     // Now Playing bar
     const defaultHomeLabel = isWebOs
       ? 'LG webOS Home'
-      : isFireTvTheme
-        ? 'Fire TV Home'
-        : 'Roku Home';
+      : isAndroidTv
+        ? 'Android TV / Izzi'
+        : isFireTvTheme
+          ? 'Fire TV Home'
+          : 'Roku Home';
     const appName = tv.active_app?.name || (on ? defaultHomeLabel : 'TV en reposo');
     if (npAppName) npAppName.textContent = appName;
     if (npMeta) {
@@ -493,6 +519,29 @@ function initHeaderAndPower({ transport, store, onRcaError, onDeviceActivated, o
 
   render();
   renderSwitcherList();
+
+  // Numeric Keypad (0-9) for direct TV channel entry (Izzi / Android TV, LG webOS, Roku)
+  const btnToggleNumpad = document.getElementById('btn-toggle-numpad');
+  const remoteNumpad = document.getElementById('remote-numpad');
+  btnToggleNumpad?.addEventListener('click', () => {
+    if (!remoteNumpad) return;
+    const willOpen = remoteNumpad.hidden;
+    remoteNumpad.hidden = !willOpen;
+    btnToggleNumpad.setAttribute('aria-expanded', String(willOpen));
+    btnToggleNumpad.textContent = willOpen ? '✕ Ocultar 0–9' : '🔢 Teclado 0–9';
+    haptic(8);
+  });
+  remoteNumpad?.addEventListener('click', async (event) => {
+    const btn = event.target.closest('[data-digit]');
+    if (!btn) return;
+    const digit = btn.dataset.digit;
+    haptic(10);
+    try {
+      await transport.sendText(digit);
+    } catch (err) {
+      onRcaError(err);
+    }
+  });
 }
 
 function bootstrap() {

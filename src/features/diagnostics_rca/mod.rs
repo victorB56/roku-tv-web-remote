@@ -108,6 +108,14 @@ async fn get_diagnostics(State(state): State<Arc<AppState>>) -> Json<Diagnostics
                         }
                     }
                 }
+                DeviceKind::AndroidTv => {
+                    let started = Instant::now();
+                    if state.androidtv.probe_cast_info(ip).await.is_some() {
+                        state
+                            .diagnostics
+                            .set_last_rtt_ms(started.elapsed().as_millis() as u64);
+                    }
+                }
             }
         }
     }
@@ -180,6 +188,19 @@ async fn get_diagnostics(State(state): State<Arc<AppState>>) -> Json<Diagnostics
                         "webos_ssap_ws"
                     };
                     (proto.to_string(), pairing.to_string(), ecp.to_string())
+                }
+                DeviceKind::AndroidTv => {
+                    let paired = dev.androidtv_config.as_ref().is_some_and(|c| c.paired);
+                    let pairing = if paired {
+                        "paired"
+                    } else {
+                        "pairing_required"
+                    };
+                    (
+                        "androidtv_remote2_6466".to_string(),
+                        pairing.to_string(),
+                        "androidtv_remote2".to_string(),
+                    )
                 }
             };
             (

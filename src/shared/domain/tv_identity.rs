@@ -242,6 +242,39 @@ pub enum DeviceKind {
     FireTv,
     #[serde(rename = "lg_webos")]
     LgWebOs,
+    #[serde(rename = "android_tv")]
+    AndroidTv,
+}
+
+pub fn default_androidtv_control_port() -> u16 {
+    6466
+}
+
+pub fn default_androidtv_pairing_port() -> u16 {
+    6467
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AndroidTvConfig {
+    #[serde(default)]
+    pub paired: bool,
+    #[serde(default = "default_androidtv_control_port")]
+    pub control_port: u16,
+    #[serde(default = "default_androidtv_pairing_port")]
+    pub pairing_port: u16,
+    #[serde(default)]
+    pub cast_build: Option<String>,
+}
+
+impl Default for AndroidTvConfig {
+    fn default() -> Self {
+        Self {
+            paired: false,
+            control_port: 6466,
+            pairing_port: 6467,
+            cast_build: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -442,15 +475,46 @@ impl DeviceCapabilities {
         }
     }
 
+    pub fn for_android_tv(cfg: Option<&AndroidTvConfig>) -> Self {
+        let requires_pairing_pin = !cfg.is_some_and(|c| c.paired);
+        Self {
+            supports_wake_on_wlan: true,
+            supports_hdmi_cec_power: true,
+            volume_mode: VolumeCapability::RelativeStepsOnly,
+            supports_hdmi_inputs: false,
+            supports_atsc_channels: true,
+            supports_picture_info_macros: false,
+            supports_key_hold: true,
+            supports_global_search: true,
+            supports_deep_links: true,
+            requires_pairing_pin,
+            supports_adb_telemetry: false,
+            supports_pointer_cursor: false,
+            supports_screen_off_audio: false,
+            supports_push_telemetry: true,
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn for_device(
         kind: DeviceKind,
         firetv_config: Option<&FireTvConfig>,
         webos_config: Option<&LgWebOsConfig>,
     ) -> Self {
+        Self::for_device_full(kind, firetv_config, webos_config, None)
+    }
+
+    pub fn for_device_full(
+        kind: DeviceKind,
+        firetv_config: Option<&FireTvConfig>,
+        webos_config: Option<&LgWebOsConfig>,
+        androidtv_config: Option<&AndroidTvConfig>,
+    ) -> Self {
         match kind {
             DeviceKind::RokuEcp => Self::for_roku(),
             DeviceKind::FireTv => Self::for_fire_tv(firetv_config),
             DeviceKind::LgWebOs => Self::for_lg_webos(webos_config),
+            DeviceKind::AndroidTv => Self::for_android_tv(androidtv_config),
         }
     }
 }
@@ -520,6 +584,8 @@ pub struct PersistedDeviceEntry {
     pub firetv_config: Option<FireTvConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webos_config: Option<LgWebOsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub androidtv_config: Option<AndroidTvConfig>,
     #[serde(default)]
     pub favorites: Vec<String>,
     #[serde(default)]
@@ -566,6 +632,7 @@ impl PersistedDevicesFile {
             room: v1.room,
             firetv_config: None,
             webos_config: None,
+            androidtv_config: None,
             favorites,
             hidden_apps,
             app_order: Vec::new(),
@@ -586,6 +653,7 @@ pub fn slugify_device_id(kind: DeviceKind, room: Option<&str>, fallback_suffix: 
         DeviceKind::RokuEcp => "roku",
         DeviceKind::FireTv => "firetv",
         DeviceKind::LgWebOs => "webos",
+        DeviceKind::AndroidTv => "androidtv",
     };
     let raw_suffix = room
         .map(str::trim)
