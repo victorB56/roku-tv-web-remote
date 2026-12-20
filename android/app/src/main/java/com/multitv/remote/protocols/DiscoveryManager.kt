@@ -70,21 +70,7 @@ class DiscoveryManager(private val context: Context) {
     }
 
     private suspend fun probeSingleHost(ip: String): List<DiscoveredTv> {
-        // CRITICAL PRIORITY RULE: Check Android TV (:6466 + :8008) BEFORE Fire TV (:8009/:8080)
-        if (isTcpPortOpen(ip, 6466, 500) || fetchEurekaInfo(ip) != null) {
-            val eureka = fetchEurekaInfo(ip)
-            return listOf(
-                DiscoveredTv(
-                    brand = TvBrand.ANDROID_TV,
-                    ip = ip,
-                    name = eureka?.name ?: "Android TV",
-                    model = eureka?.model ?: "Android TV Remote v2",
-                    requiresPairing = true,
-                    protocolHint = "mTLS :6466/:6467"
-                )
-            )
-        }
-
+        // 1. Roku TV (:8060)
         if (isTcpPortOpen(ip, 8060, 500)) {
             val roku = fetchRokuInfo(ip)
             return listOf(
@@ -100,12 +86,14 @@ class DiscoveryManager(private val context: Context) {
             )
         }
 
+        // 2. LG webOS (:3001 / :3000) — MUST be checked before :8008 because modern webOS TVs have Chromecast Built-in!
         if (isTcpPortOpen(ip, 3001, 500) || isTcpPortOpen(ip, 3000, 400)) {
+            val castName = fetchEurekaInfo(ip)?.name?.takeIf { it != "Android TV" }
             return listOf(
                 DiscoveredTv(
                     brand = TvBrand.LG_WEBOS,
                     ip = ip,
-                    name = "LG webOS TV",
+                    name = castName ?: "LG webOS TV",
                     model = "webOS SSAP",
                     requiresPairing = true,
                     protocolHint = "WSS :3001"
@@ -113,6 +101,22 @@ class DiscoveryManager(private val context: Context) {
             )
         }
 
+        // 3. Android TV / Google TV / Izzi TV — strictly requires Remote v2 port :6466 (never :8008 alone!)
+        if (isTcpPortOpen(ip, 6466, 500)) {
+            val eureka = fetchEurekaInfo(ip)
+            return listOf(
+                DiscoveredTv(
+                    brand = TvBrand.ANDROID_TV,
+                    ip = ip,
+                    name = eureka?.name ?: "Android TV",
+                    model = eureka?.model ?: "Android TV Remote v2",
+                    requiresPairing = true,
+                    protocolHint = "mTLS :6466/:6467"
+                )
+            )
+        }
+
+        // 4. Amazon Fire TV (:8080 / :8009)
         if (isTcpPortOpen(ip, 8080, 500) || isTcpPortOpen(ip, 8009, 500)) {
             return listOf(
                 DiscoveredTv(
@@ -268,39 +272,7 @@ class DiscoveryManager(private val context: Context) {
             if (hit.friendlyNameHeader.isNotBlank()) lgNameByIp[hit.ip] = hit.friendlyNameHeader
         }
 
-        // 1. CRITICAL PRIORITY: Android TV (:6466 + :8008/setup/eureka_info) FIRST
-        val androidCandidates = linkedSetOf<String>()
-        androidCandidates.addAll(scan.androidTvIps)
-        // Also check DIAL hits to see if any of them are actually Android TV / Chromecast
-        val dialHits = ssdpHits.filter {
-            it.st.contains("dial", ignoreCase = true) || it.location.contains(":8009")
-        }
-        val dialAndroidChecks = dialHits.map { it.ip }.distinct().map { ip ->
-            async(Dispatchers.IO) {
-                if (ip !in androidCandidates && (isTcpPortOpen(ip, 6466, 300) || fetchEurekaInfo(ip) != null)) {
-                    ip
-                } else null
-            }
-        }.awaitAll().filterNotNull()
-        androidCandidates.addAll(dialAndroidChecks)
-
-        val androidTvs = androidCandidates.map { ip ->
-            async(Dispatchers.IO) {
-                val eureka = fetchEurekaInfo(ip)
-                DiscoveredTv(
-                    brand = TvBrand.ANDROID_TV,
-                    ip = ip,
-                    mac = macByIp[ip].orEmpty(),
-                    name = eureka?.name ?: "Android TV",
-                    model = eureka?.model ?: "Android TV Remote v2",
-                    requiresPairing = true,
-                    protocolHint = "mTLS :6466/:6467"
-                )
-            }
-        }.awaitAll()
-        androidTvs.forEach { results[it.ip] = it }
-
-        // 2. Roku TV (:8060 / roku:ecp)
+        // 1. Roku TV (:8060 / roku:ecp)
         val rokuCandidates = linkedSetOf<String>()
         rokuCandidates.addAll(scan.rokuIps)
         ssdpHits.filter { it.st.contains("roku:ecp", ignoreCase = true) }
@@ -322,23 +294,58 @@ class DiscoveryManager(private val context: Context) {
         }.awaitAll()
         rokuTvs.forEach { results[it.ip] = it }
 
-        // 3. LG webOS (:3001 / webos-second-screen)
+        // 2. LG webOS (:3001 / webos-second-screen) — MUST come before Android TV because modern webOS TVs expose :8008 Chromecast Built-in!
         val webOsCandidates = linkedSetOf<String>()
         webOsCandidates.addAll(scan.webOsIps)
         ssdpHits.filter { it.st.contains("webos-second-screen", ignoreCase = true) }
             .forEach { webOsCandidates.add(it.ip) }
 
-        webOsCandidates.filter { it !in results }.forEach { ip ->
-            results[ip] = DiscoveredTv(
-                brand = TvBrand.LG_WEBOS,
-                ip = ip,
-                mac = macByIp[ip].orEmpty(),
-                name = lgNameByIp[ip]?.ifBlank { "LG webOS TV" } ?: "LG webOS TV",
-                model = "webOS SSAP",
-                requiresPairing = true,
-                protocolHint = "WSS :3001"
-            )
+        val webOsTvs = webOsCandidates.filter { it !in results }.map { ip ->
+            async(Dispatchers.IO) {
+                val friendly = lgNameByIp[ip]?.takeIf { it.isNotBlank() }
+                    ?: fetchEurekaInfo(ip)?.name?.takeIf { it != "Android TV" }
+                    ?: "LG webOS TV"
+                DiscoveredTv(
+                    brand = TvBrand.LG_WEBOS,
+                    ip = ip,
+                    mac = macByIp[ip].orEmpty(),
+                    name = friendly,
+                    model = "webOS SSAP",
+                    requiresPairing = true,
+                    protocolHint = "WSS :3001"
+                )
+            }
+        }.awaitAll()
+        webOsTvs.forEach { results[it.ip] = it }
+
+        // 3. Android TV / Google TV / Izzi TV — strictly requires Remote v2 port :6466 (never :8008 alone!)
+        val androidCandidates = linkedSetOf<String>()
+        androidCandidates.addAll(scan.androidTvIps.filter { it !in results })
+        val dialHits = ssdpHits.filter {
+            it.st.contains("dial", ignoreCase = true) || it.location.contains(":8009")
         }
+        val dialAndroidChecks = dialHits.map { it.ip }.distinct().filter { it !in results && it !in androidCandidates }.map { ip ->
+            async(Dispatchers.IO) {
+                if (isTcpPortOpen(ip, 6466, 300)) ip else null
+            }
+        }.awaitAll().filterNotNull()
+        androidCandidates.addAll(dialAndroidChecks)
+
+        val androidTvs = androidCandidates.filter { it !in results }.map { ip ->
+            async(Dispatchers.IO) {
+                val eureka = fetchEurekaInfo(ip)
+                DiscoveredTv(
+                    brand = TvBrand.ANDROID_TV,
+                    ip = ip,
+                    mac = macByIp[ip].orEmpty(),
+                    name = eureka?.name ?: "Android TV",
+                    model = eureka?.model ?: "Android TV Remote v2",
+                    requiresPairing = true,
+                    protocolHint = "mTLS :6466/:6467"
+                )
+            }
+        }.awaitAll()
+        androidTvs.forEach { results[it.ip] = it }
 
         // 4. Amazon Fire TV (:8080 or Amazon-filtered DIAL :8009), strictly excluding Android TVs!
         val fireCandidates = linkedSetOf<String>()
