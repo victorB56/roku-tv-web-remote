@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Remote body -->
+    <path
+        android:fillColor="#FF1C2433"
+        android:strokeColor="#FF10B981"
+        android:strokeWidth="2.5"
+        android:pathData="M42,24h24c4.4,0 8,3.6 8,8v44c0,4.4 -3.6,8 -8,8H42c-4.4,0 -8,-3.6 -8,-8V32C34,27.6 37.6,24 42,24z" />
+    <!-- Power button -->
+    <path
+        android:fillColor="#FFEF4444"
+        android:pathData="M46,35m-3.5,0a3.5,3.5 0 1,1 7,0a3.5,3.5 0 1,1 -7,0" />
+    <!-- D-Pad ring -->
+    <path
+        android:fillColor="#FF10B981"
+        android:pathData="M54,53m-11,0a11,11 0 1,1 22,0a11,11 0 1,1 -22,0" />
+    <!-- OK center -->
+    <path
+        android:fillColor="#FF0B111A"
+        android:pathData="M54,53m-4.5,0a4.5,4.5 0 1,1 9,0a4.5,4.5 0 1,1 -9,0" />
+    <!-- Lower buttons -->
+    <path
+        android:fillColor="#FF94A3B8"
+        android:pathData="M43,72h7v3h-7zM58,72h7v3h-7z" />
+</vector>

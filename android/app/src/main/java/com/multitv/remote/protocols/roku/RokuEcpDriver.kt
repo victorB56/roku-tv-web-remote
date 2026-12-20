@@ -1,0 +1,400 @@
+package com.multitv.remote.protocols.roku
+
+import com.multitv.remote.data.model.RemoteKey
+import com.multitv.remote.data.model.TvApp
+import com.multitv.remote.data.model.TvBrand
+import com.multitv.remote.data.model.TvDevice
+import com.multitv.remote.data.model.TvLiveState
+import com.multitv.remote.data.model.VideoInput
+import com.multitv.remote.protocols.PairingMode
+import com.multitv.remote.protocols.PairingResult
+import com.multitv.remote.protocols.TvDriver
+import com.multitv.remote.protocols.WolSender
+import com.multitv.remote.protocols.createLanOkHttpClient
+import com.multitv.remote.protocols.requirePrivateLanIp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
+
+class RokuEcpDriver(
+    private val wolSender: WolSender
+) : TvDriver {
+
+    override val brand: TvBrand = TvBrand.ROKU
+
+    private val client = createLanOkHttpClient(
+        connectTimeoutMs = 3_500L,
+        readTimeoutMs = 5_000L,
+        writeTimeoutMs = 5_000L
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val volumeJobs = ConcurrentHashMap<String, Job>()
+    private val emptyBody = ByteArray(0).toRequestBody(null)
+
+    override suspend fun startPairing(device: TvDevice, mode: PairingMode): PairingResult =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val ip = requirePrivateLanIp(device.ip)
+                val xml = httpGet("http://$ip:8060/query/device-info")
+                val ecpMode = extractXmlTag(xml, "ecp-setting-mode")?.lowercase().orEmpty()
+                if (ecpMode == "limited" || ecpMode == "disabled") {
+                    return@withContext PairingResult.Failed(
+                        reason = "Roku ECP está en modo '$ecpMode'. En tu TV ve a Configuración → Sistema → Configuración avanzada del sistema → Control por aplicaciones móviles → Permisivo."
+                    )
+                }
+                val mac = extractXmlTag(xml, "wifi-mac")?.ifBlank { null }
+                    ?: extractXmlTag(xml, "ethernet-mac").orEmpty()
+                PairingResult.Paired(mac = mac.uppercase())
+            }.getOrElse { err ->
+                PairingResult.Failed(
+                    reason = "No se pudo conectar con Roku TV (${device.ip}:8060): ${err.message}",
+                    cause = err
+                )
+            }
+        }
+
+    override suspend fun completePairing(device: TvDevice, pin: String): PairingResult =
+        startPairing(device, PairingMode.PROMPT)
+
+    override suspend fun sendKey(device: TvDevice, key: RemoteKey): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val ip = requirePrivateLanIp(device.ip)
+                if (key == RemoteKey.VOL_UP || key == RemoteKey.VOL_DOWN || key == RemoteKey.MUTE) {
+                    volumeJobs.remove(device.id)?.cancel()
+                }
+                if (key == RemoteKey.POWER_ON) {
+                    wake(device).getOrThrow()
+                    return@runCatching
+                }
+                val ecpKey = mapKeyToEcp(key) ?: return@runCatching
+                httpPost("http://$ip:8060/keypress/$ecpKey")
+            }
+        }
+
+    override suspend fun sendText(device: TvDevice, text: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val ip = requirePrivateLanIp(device.ip)
+                var index = 0
+                while (index < text.length) {
+                    val cp = text.codePointAt(index)
+                    val charStr = String(Character.toChars(cp))
+                    index += Character.charCount(cp)
+                    val encoded = encodeRokuLiteral(charStr)
+                    httpPost("http://$ip:8060/keypress/Lit_$encoded")
+                    if (index < text.length) {
+                        delay(70L)
+                    }
+                }
+            }
+        }
+
+    override suspend fun setVolume(device: TvDevice, volume: Int): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val ip = requirePrivateLanIp(device.ip)
+                val target = volume.coerceIn(0, 100)
+                volumeJobs.remove(device.id)?.cancel()
+
+                val audio = fetchAudioState(ip)
+                    ?: throw IOException("No se pudo leer el volumen actual de Roku TV")
+                val delta = target - audio.volume
+                if (delta == 0) return@runCatching
+
+                val key = if (delta > 0) "VolumeUp" else "VolumeDown"
+                val steps = kotlin.math.abs(delta).coerceAtMost(50)
+
+                val job = scope.launch {
+                    for (i in 0 until steps) {
+                        httpPost("http://$ip:8060/keypress/$key")
+                        if (i < steps - 1) delay(80L)
+                    }
+                }
+                volumeJobs[device.id] = job
+                try {
+                    job.join()
+                } catch (_: CancellationException) {
+                    // Superseded by newer volume change
+                }
+            }
+        }
+
+    override suspend fun getApps(device: TvDevice): Result<List<TvApp>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val ip = requirePrivateLanIp(device.ip)
+                val xml = httpGet("http://$ip:8060/query/apps")
+                parseRokuApps(xml)
+                    .filter { it.type.equals("appl", ignoreCase = true) }
+                    .map { entry ->
+                        val cleanName = normalizeLabel(entry.name)
+                        TvApp(
+                            id = entry.id,
+                            name = cleanName,
+                            iconUrl = "http://$ip:8060/query/icon/${entry.id}",
+                            bgHex = appColorHex(entry.id, cleanName),
+                            abbr = cleanName.take(2).uppercase()
+                        )
+                    }
+            }
+        }
+
+    override suspend fun launchApp(device: TvDevice, appId: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val ip = requirePrivateLanIp(device.ip)
+                httpPost("http://$ip:8060/launch/${URLEncoder.encode(appId, "UTF-8")}")
+            }
+        }
+
+    override suspend fun getInputs(device: TvDevice): Result<List<VideoInput>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val ip = requirePrivateLanIp(device.ip)
+                val xml = httpGet("http://$ip:8060/query/apps")
+                val activeId = runCatching {
+                    val activeXml = httpGet("http://$ip:8060/query/active-app")
+                    Regex("<app[^>]*id=\"([^\"]+)\"").find(activeXml)?.groupValues?.get(1)
+                }.getOrNull()
+
+                val rawInputs = parseRokuApps(xml)
+                    .filter { it.type.equals("tvin", ignoreCase = true) }
+
+                val labelCounts = rawInputs.groupingBy { normalizeLabel(it.name) }.eachCount()
+                rawInputs.map { entry ->
+                    val baseLabel = normalizeLabel(entry.name)
+                    val suffix = entry.id.substringAfter("tvinput.", "").uppercase()
+                    val label = if ((labelCounts[baseLabel] ?: 0) > 1 && suffix.isNotBlank()) {
+                        "$baseLabel ($suffix)"
+                    } else {
+                        baseLabel
+                    }
+                    VideoInput(
+                        id = entry.id,
+                        label = label,
+                        subtitle = suffix,
+                        isActive = entry.id == activeId
+                    )
+                }
+            }
+        }
+
+    override suspend fun switchInput(device: TvDevice, inputId: String): Result<Unit> =
+        launchApp(device, inputId)
+
+    override suspend fun getLiveState(device: TvDevice): Result<TvLiveState> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val ip = requirePrivateLanIp(device.ip)
+                val infoXml = httpGet("http://$ip:8060/query/device-info")
+                val powerMode = extractXmlTag(infoXml, "power-mode").orEmpty()
+                val poweredOn = powerMode.equals("PowerOn", ignoreCase = true)
+
+                val audio = fetchAudioState(ip)
+                val activeXml = runCatching { httpGet("http://$ip:8060/query/active-app") }.getOrNull()
+                val activeMatch = activeXml?.let {
+                    Regex("<app([^>]*)>(.*?)</app>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                        .find(it)
+                }
+                val attrs = activeMatch?.groupValues?.get(1).orEmpty()
+                val activeName = activeMatch?.groupValues?.get(2)?.let { normalizeLabel(it) }
+                val activeType = Regex("type=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1).orEmpty()
+                val isInput = activeType.equals("tvin", ignoreCase = true)
+
+                TvLiveState(
+                    online = true,
+                    poweredOn = poweredOn,
+                    volume = audio?.volume,
+                    volumeMax = 100,
+                    muted = audio?.muted ?: false,
+                    activeApp = if (!isInput) activeName else null,
+                    activeInput = if (isInput) activeName else null
+                )
+            }
+        }
+
+    override suspend fun wake(device: TvDevice): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val ip = requirePrivateLanIp(device.ip)
+                if (device.mac.isNotBlank()) {
+                    wolSender.sendWakeOnLan(device.mac, ip)
+                }
+                // Poll briefly for device-info reachability, then send discrete PowerOn
+                var reachable = false
+                for (attempt in 0 until 5) {
+                    val ok = runCatching {
+                        httpGet("http://$ip:8060/query/device-info")
+                        true
+                    }.getOrDefault(false)
+                    if (ok) {
+                        reachable = true
+                        break
+                    }
+                    delay(400L)
+                }
+                if (reachable) {
+                    httpPost("http://$ip:8060/keypress/PowerOn")
+                }
+            }
+        }
+
+    override fun disconnect(deviceId: String) {
+        volumeJobs.remove(deviceId)?.cancel()
+    }
+
+    override fun close() {
+        volumeJobs.values.forEach { it.cancel() }
+        volumeJobs.clear()
+        scope.cancel()
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
+    }
+
+    private data class AudioState(val volume: Int, val muted: Boolean)
+
+    private fun fetchAudioState(ip: String): AudioState? {
+        return runCatching {
+            val xml = httpGet("http://$ip:8060/query/audio-device")
+            val vol = extractXmlTag(xml, "volume")?.toIntOrNull()
+                ?: Regex("volume=\"(\\d+)\"").find(xml)?.groupValues?.get(1)?.toIntOrNull()
+                ?: return null
+            val muted = extractXmlTag(xml, "muted")?.equals("true", ignoreCase = true)
+                ?: Regex("muted=\"(true|false)\"", RegexOption.IGNORE_CASE)
+                    .find(xml)?.groupValues?.get(1)?.equals("true", ignoreCase = true)
+                ?: false
+            AudioState(vol.coerceIn(0, 100), muted)
+        }.getOrNull()
+    }
+
+    private data class RawRokuApp(val id: String, val type: String, val name: String)
+
+    private fun parseRokuApps(xml: String): List<RawRokuApp> {
+        val regex = Regex("<app([^>]*)>(.*?)</app>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        return regex.findAll(xml).mapNotNull { match ->
+            val attrs = match.groupValues[1]
+            val name = match.groupValues[2]
+            val id = Regex("id=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1) ?: return@mapNotNull null
+            val type = Regex("type=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1) ?: "appl"
+            RawRokuApp(id, type, name)
+        }.toList()
+    }
+
+    private fun httpGet(url: String): String {
+        val req = Request.Builder().url(url).get().build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("Roku ECP GET $url failed with HTTP ${resp.code}")
+            }
+            return resp.body?.string().orEmpty()
+        }
+    }
+
+    private fun httpPost(url: String) {
+        val req = Request.Builder().url(url).post(emptyBody).build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 403) {
+                throw IOException(
+                    "HTTP 403 Forbidden en Roku ECP. Activa Control por aplicaciones móviles → Permisivo en tu Roku TV."
+                )
+            }
+            if (!resp.isSuccessful) {
+                throw IOException("Roku ECP POST $url failed with HTTP ${resp.code}")
+            }
+        }
+    }
+
+    private fun mapKeyToEcp(key: RemoteKey): String? = when (key) {
+        RemoteKey.HOME -> "Home"
+        RemoteKey.BACK -> "Back"
+        RemoteKey.UP -> "Up"
+        RemoteKey.DOWN -> "Down"
+        RemoteKey.LEFT -> "Left"
+        RemoteKey.RIGHT -> "Right"
+        RemoteKey.SELECT -> "Select"
+        RemoteKey.MENU, RemoteKey.INFO, RemoteKey.GUIDE -> "Info"
+        RemoteKey.PLAY_PAUSE, RemoteKey.PLAY, RemoteKey.PAUSE -> "Play"
+        RemoteKey.REW -> "Rev"
+        RemoteKey.FWD -> "Fwd"
+        RemoteKey.REPLAY_10S -> "InstantReplay"
+        RemoteKey.VOL_UP -> "VolumeUp"
+        RemoteKey.VOL_DOWN -> "VolumeDown"
+        RemoteKey.MUTE -> "VolumeMute"
+        RemoteKey.CH_UP -> "ChannelUp"
+        RemoteKey.CH_DOWN -> "ChannelDown"
+        RemoteKey.POWER_ON -> "PowerOn"
+        RemoteKey.POWER_OFF, RemoteKey.SCREEN_OFF -> "PowerOff"
+        RemoteKey.BACKSPACE -> "Backspace"
+        RemoteKey.ENTER -> "Enter"
+        RemoteKey.DIGIT_0 -> "Lit_0"
+        RemoteKey.DIGIT_1 -> "Lit_1"
+        RemoteKey.DIGIT_2 -> "Lit_2"
+        RemoteKey.DIGIT_3 -> "Lit_3"
+        RemoteKey.DIGIT_4 -> "Lit_4"
+        RemoteKey.DIGIT_5 -> "Lit_5"
+        RemoteKey.DIGIT_6 -> "Lit_6"
+        RemoteKey.DIGIT_7 -> "Lit_7"
+        RemoteKey.DIGIT_8 -> "Lit_8"
+        RemoteKey.DIGIT_9 -> "Lit_9"
+    }
+
+    private fun encodeRokuLiteral(charStr: String): String {
+        val bytes = charStr.toByteArray(StandardCharsets.UTF_8)
+        val sb = StringBuilder()
+        for (b in bytes) {
+            val u = b.toInt() and 0xFF
+            val isUnreserved = (u in 'A'.code..'Z'.code) ||
+                (u in 'a'.code..'z'.code) ||
+                (u in '0'.code..'9'.code) ||
+                u == '-'.code || u == '_'.code || u == '.'.code || u == '~'.code
+            if (isUnreserved) {
+                sb.append(u.toChar())
+            } else {
+                sb.append(String.format("%%%02X", u))
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun normalizeLabel(raw: String): String =
+        raw.replace('\u00A0', ' ')
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    private fun extractXmlTag(xml: String, tag: String): String? =
+        Regex("<$tag[^>]*>(.*?)</$tag>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .find(xml)?.groupValues?.get(1)?.trim()
+
+    private fun appColorHex(id: String, name: String): String {
+        val lower = name.lowercase()
+        return when {
+            id == "12" || "netflix" in lower -> "#E50914"
+            id == "837" || "youtube" in lower -> "#FF0000"
+            id == "13" || "prime" in lower -> "#00A8E1"
+            id == "291097" || "disney" in lower -> "#113CCF"
+            id == "22297" || "spotify" in lower -> "#1DB954"
+            "max" in lower || "hbo" in lower -> "#5822B4"
+            "vix" in lower -> "#FF5A00"
+            else -> "#3B1D5E"
+        }
+    }
+}

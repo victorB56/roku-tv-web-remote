@@ -3,7 +3,7 @@ target/
 **/*.rs.bk
 
 # Runtime persisted user data (TV IP/MAC/serial, icons cache, macros, hidden apps)
-data/
+/data/
 
 # Local environment secrets & overrides
 .env

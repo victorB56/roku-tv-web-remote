@@ -1,0 +1,163 @@
+package com.multitv.remote.data.model
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class TvBrand(
+    val displayName: String,
+    val accentHex: String,
+    val supportsChannels: Boolean,
+    val supportsInputs: Boolean,
+    val supportsMagicCursor: Boolean,
+    val supportsDiscretePlayPause: Boolean
+) {
+    ANDROID_TV(
+        displayName = "Android TV",
+        accentHex = "#10B981",
+        supportsChannels = true,
+        supportsInputs = false,
+        supportsMagicCursor = false,
+        supportsDiscretePlayPause = false
+    ),
+    LG_WEBOS(
+        displayName = "LG webOS",
+        accentHex = "#E11D48",
+        supportsChannels = true,
+        supportsInputs = true,
+        supportsMagicCursor = true,
+        supportsDiscretePlayPause = true
+    ),
+    ROKU(
+        displayName = "Roku TV",
+        accentHex = "#9333EA",
+        supportsChannels = true,
+        supportsInputs = true,
+        supportsMagicCursor = false,
+        supportsDiscretePlayPause = false
+    ),
+    FIRE_TV(
+        displayName = "Fire TV",
+        accentHex = "#F97316",
+        supportsChannels = false,
+        supportsInputs = false,
+        supportsMagicCursor = false,
+        supportsDiscretePlayPause = false
+    )
+}
+
+@Serializable
+enum class RemoteKey {
+    HOME,
+    BACK,
+    UP,
+    DOWN,
+    LEFT,
+    RIGHT,
+    SELECT,
+    MENU,
+    GUIDE,
+    INFO,
+    PLAY_PAUSE,
+    PLAY,
+    PAUSE,
+    REW,
+    FWD,
+    REPLAY_10S,
+    VOL_UP,
+    VOL_DOWN,
+    MUTE,
+    CH_UP,
+    CH_DOWN,
+    POWER_ON,
+    POWER_OFF,
+    SCREEN_OFF,
+    BACKSPACE,
+    ENTER,
+    DIGIT_0,
+    DIGIT_1,
+    DIGIT_2,
+    DIGIT_3,
+    DIGIT_4,
+    DIGIT_5,
+    DIGIT_6,
+    DIGIT_7,
+    DIGIT_8,
+    DIGIT_9;
+
+    companion object {
+        fun fromDigit(digit: Int): RemoteKey? = when (digit) {
+            0 -> DIGIT_0
+            1 -> DIGIT_1
+            2 -> DIGIT_2
+            3 -> DIGIT_3
+            4 -> DIGIT_4
+            5 -> DIGIT_5
+            6 -> DIGIT_6
+            7 -> DIGIT_7
+            8 -> DIGIT_8
+            9 -> DIGIT_9
+            else -> null
+        }
+    }
+}
+
+@Serializable
+data class TvDevice(
+    val id: String,
+    val brand: TvBrand,
+    val room: String,
+    val name: String,
+    val ip: String,
+    val mac: String = "",
+    val model: String = "",
+    val paired: Boolean = false,
+    val clientKey: String = "",
+    val clientToken: String = "",
+    val activeInput: String = "",
+    val favorites: List<String> = emptyList(),
+    val hiddenApps: List<String> = emptyList(),
+    val appOrder: List<String> = emptyList(),
+    /** Number of quick-access apps in Easy Mode (2, 4, 6, or 0 for all visible apps). */
+    val easyAppsLimit: Int = 4
+)
+
+@Serializable
+data class TvApp(
+    val id: String,
+    val name: String,
+    val iconUrl: String? = null,
+    val bgHex: String = "#1F2937",
+    val abbr: String = "",
+    val isFavorite: Boolean = false,
+    val isHidden: Boolean = false
+)
+
+@Serializable
+data class VideoInput(
+    val id: String,
+    val label: String,
+    val subtitle: String = "",
+    val isActive: Boolean = false
+)
+
+@Serializable
+data class DiscoveredTv(
+    val brand: TvBrand,
+    val ip: String,
+    val mac: String = "",
+    val name: String,
+    val model: String = "",
+    val requiresPairing: Boolean = false,
+    val protocolHint: String = ""
+)
+
+@Serializable
+data class TvLiveState(
+    val online: Boolean = false,
+    val poweredOn: Boolean = false,
+    val volume: Int? = null,
+    val volumeMax: Int = 100,
+    val muted: Boolean = false,
+    val activeApp: String? = null,
+    val activeInput: String? = null
+)

@@ -1,14 +1,19 @@
-# Multi-TV Web Remote Hub (`roku-web`)
+# Multi-TV Remote Hub (`roku-web` + App Android Nativa)
 
-Control remoto web **ultraligero, instantáneo y 100% local** para **Roku TV**, **Amazon Fire TV Stick** y **LG webOS TV** en tu red Wi-Fi, construido en **Rust (`axum 0.8` + `tokio`)** bajo **Vertical Slice Architecture (VSA)** y **RCA (*Rust Clean Architecture* + *Root Cause Analysis*)**, con interfaz **Dark OLED PWA** adaptativa (*Mobile-First* + *Cockpit* de escritorio).
+Control remoto **ultraligero, instantáneo y 100% local** para **Roku TV**, **Amazon Fire TV Stick**, **LG webOS TV** y **Android TV / Google TV** (incluyendo cajas de operador como Izzi TV, Chromecast con Google TV, Xiaomi Mi Box, Sony/TCL/Hisense Android TV) en tu red Wi-Fi.
+
+Incluye **dos implementaciones independientes**:
+1. **Hub Web 24/7 (`src/` + `www/`):** servidor **Rust (`axum 0.8` + `tokio`)** bajo **Vertical Slice Architecture (VSA)** y **RCA** con interfaz **Dark OLED PWA** instalable y despliegue Docker.
+2. **App Android 100% Nativa Autónoma (`android/`):** aplicación **Kotlin + Jetpack Compose + Material 3** para **Android 12 en adelante (`minSdk = 31`, `targetSdk = 35`)** que controla tus TVs **directamente por Wi-Fi sin necesitar servidor Linux**.
 
 ---
 
 ## Características Principales
 
-- **Hub Multi-TV (Roku TV + Amazon Fire TV Stick + LG webOS TV):**
-  - Controla varias televisiones y Fire TV Sticks por habitación desde una sola app web.
-  - **Tema de color adaptativo:** la interfaz cambia automáticamente a **Morado** en Roku TV, **Naranja/Ámbar** en Fire TV Stick y **Crimson/Magenta** en LG webOS TV.
+- **Hub Multi-TV (Roku TV + Amazon Fire TV Stick + LG webOS TV + Android TV / Google TV):**
+  - Controla varias televisiones, sticks y decodificadores Android TV por habitación desde una sola interfaz.
+  - **Tema de color adaptativo:** la interfaz cambia automáticamente a **Morado** en Roku TV, **Naranja/Ámbar** en Fire TV Stick, **Crimson/Magenta** en LG webOS TV y **Verde Esmeralda** en Android TV / Google TV.
+  - **Soporte Nativo Android TV / Google TV (`Remote Protocol v2 mTLS :6466 / :6467`):** sin necesidad de activar ADB ni Modo Desarrollador; vinculación segura con código hexadecimal de 6 caracteres (validado por SHA-256), telemetría push de volumen y app activa, navegación D-Pad, **Canales de TV (`Canal − / Guía / Canal +`)** y **Teclado Numérico `0–9`** directo.
   - **Barra de cambio rápido en 1 toque:** alterna entre habitaciones (`Recámara · Roku`, `Sala · Fire TV`, `LG webOS`, `＋ TV`) al instante sin abrir menús.
 - **Asistente de Configuración Inicial en 3 Pasos (`＋ TV` / `⚙`):**
   - **Paso 1 (`Elegir TV`):** escaneo automático de tu Wi-Fi (**SSDP `:1900` + ARP + ECP `:8060` + DIAL `:8009` + SSAP `:3001`/`:3000`**) con tarjetas listas para tocar; la IP manual queda oculta en un desplegable.
@@ -87,7 +92,9 @@ flowchart TB
 │   │   ├── ports/             # Traits desacoplados
 │   │   └── infra/             # Adaptadores Roku ECP, Fire TV Lightning/ADB, LG webOS SSAP, SSDP/ARP, WoL y RCA
 │   └── features/              # 8 rebanadas verticales autónomas (axum 0.8)
-├── .agents/skills/            # 3 Skills Antigravity reutilizables y sanitizadas (Roku, Fire TV, LG webOS)
+├── .agents/skills/            # 4 Skills Antigravity reutilizables y sanitizadas (Roku, Fire TV, LG webOS, Android TV)
+├── android/                   # App Android 100% Nativa Autónoma (Kotlin + Jetpack Compose + Material 3, API 31–35)
+│   └── releases/              # APK precompilado listo para instalar (MultiTV-Remote-v1.0.apk)
 └── www/                       # Frontend Vanilla ES2022 Modules + PWA (manifest + sw.js + PNG icons)
 ```
 
@@ -112,9 +119,50 @@ Para que el control completo (incluyendo volumen y teclas remotas) funcione sin 
 2. *(Para encender la TV desde la app cuando esté apagada)*: activa **Encendido de TV con móvil → Encender mediante Wi-Fi** (y si usas webOS 22–26 y no despierta, desactiva **Inicio rápido+** en `General → Sistema → Ajustes adicionales`).
 3. En la primera vinculación, pulsa **Aceptar** en el aviso de tu TV LG (o elige modo **PIN de 8 dígitos**); el servidor guarda el `client-key` y resuelve la MAC automáticamente.
 
+### Android TV / Google TV (y cajas de operador)
+1. Asegúrate de que el dispositivo esté encendido en la misma red Wi-Fi (no requiere activar Depuración ADB ni Modo Desarrollador).
+2. La app utiliza el **Android TV Remote Protocol v2** oficial (`:6467` emparejamiento / `:6466` control por mTLS + Protobuf) y descubrimiento por `:6466` + Google Cast `:8008`.
+3. En la primera vinculación, captura el **código hexadecimal de 6 caracteres (`0–9`, `A–F`)** que aparece en la pantalla de tu TV; el certificado cliente RSA-2048 se guarda localmente en el dispositivo.
+
 ---
 
-## Cómo Ejecutar en Local
+## App Android 100% Nativa Autónoma (`android/`)
+
+La carpeta [`android/`](android/) contiene una aplicación nativa de Android (**Kotlin 2.0 + Jetpack Compose + Material 3 Dark OLED**) compatible con **Android 12 en adelante (`minSdk = 31`, `targetSdk = 35`)**.
+
+### ¿Cómo funciona?
+- **100% Autónoma (Cero Servidor):** el teléfono se comunica directamente por Wi-Fi local con tus dispositivos sin pasar por la nube ni requerir el servidor Rust/Docker encendido. Funciona en cualquier casa o red Wi-Fi.
+- **Descubrimiento y Despertado LAN:** adquiere `WifiManager.MulticastLock` para descubrimiento **SSDP** (Roku, LG webOS, DIAL Fire TV) y sondeo paralelo de puertos privados **RFC-1918** (`:6466`/`:8008` priorizado antes de `:8009`, `:8060`, `:3001`, `:8080`), además de enviar paquetes **Wake-on-LAN UDP** directamente desde el celular.
+- **Almacenamiento 100% Local:** las TVs vinculadas, llaves de emparejamiento (`client-key`, `clientToken`, certificado mTLS RSA-2048), orden de apps, favoritas y preferencias de Modo Fácil se guardan únicamente en el teléfono (**Jetpack DataStore** + almacenamiento privado de la app).
+- **Seguridad de Red:** toda conexión local valida estrictamente que la IP destino pertenezca a rangos privados **RFC-1918** (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), sin enviar telemetría a servicios externos.
+
+### Pantallas y Funciones Nativas
+- **Asistente de Primer Inicio (4 pasos):** bienvenida, escaneo radar Wi-Fi, selección o nombre editable de habitación (`✎`), vinculación guiada según la marca (1 toque en Roku, Aviso/PIN 8 dígitos en LG, PIN 4 dígitos en Fire TV, código hex 6 caracteres en Android TV) y elección de modo inicial.
+- **Control Principal:** selector rápido de TV mediante **Material 3 Bottom Sheet**, temas Dark OLED adaptativos por marca, **intercepción de botones físicos laterales de volumen del teléfono (`onKeyDown`)** con vibración háptica, D-Pad + Trackpad Magic Remote, **Canales de TV (`Canal − / Guía / Canal +`)** y **Teclado Numérico `0–9`**.
+- **Apps y Entradas (Launcher 3 columnas):** selector único de **Entrada de Video** (`Bottom Sheet` HDMI / TV en Vivo / AV), buscador en vivo, filtro **★ Favoritas** y modo **`✎ Ordenar`** con intercambio táctil (*Tap-to-Swap*).
+- **Modo Fácil (Diseño de Control Remoto Físico):** chasis táctil esculpido con LED de estado, botón Power SVG, acceso directo **`🔢 123 · Canal`** (Bottom Sheet gigante `0–9`), rueda D-Pad, palancas verticales **VOL** y **CANAL**, y personalizador de accesos rápidos (`2 / 4 / 6 / Todas`).
+- **Voz y Teclado Nativo:** dictado en español con `SpeechRecognizer` nativo de Android + entrada UTF-8.
+- **Widget de Escritorio 4×2 (Jetpack Glance, Android 12+) + Quick Settings Tile:** alterna de TV directo en el widget, enciende/apaga con WoL, ajusta volumen/silencio y abre **Netflix / YouTube / Guía o HDMI 1** sin abrir la app.
+
+### Instalar el APK precompilado
+Descarga e instala [`android/releases/MultiTV-Remote-v1.0.apk`](android/releases/MultiTV-Remote-v1.0.apk) directamente en tu teléfono (Android 12+), o instálalo por USB con `adb`:
+
+```bash
+adb install -r android/releases/MultiTV-Remote-v1.0.apk
+```
+
+### Compilar desde el código fuente
+Requiere **JDK 17** y **Android SDK API 35**:
+
+```bash
+cd android
+./gradlew testDebugUnitTest assembleDebug
+# APK generado en: android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+---
+
+## Cómo Ejecutar el Hub Web en Local
 
 ### 1. Requisitos
 - **Rust (`1.80+`)** con `cargo`.
@@ -170,11 +218,12 @@ El script empaqueta el proyecto excluyendo `target/`, `data/` y `.env*`, lo tran
 
 ## Skills Reutilizables de Antigravity (`.agents/skills/`)
 
-Este repositorio incluye **3 skills independientes y 100% sanitizadas** (sin IPs reales, MACs, seriales ni tokens) descubiertas automáticamente por Antigravity para reutilizar todo el conocimiento de protocolos Multi-TV en otros proyectos:
+Este repositorio incluye **4 skills independientes y 100% sanitizadas** (sin IPs reales, MACs, seriales ni tokens) descubiertas automáticamente por Antigravity para reutilizar todo el conocimiento de protocolos Multi-TV en otros proyectos:
 
 - **`.agents/skills/roku-ecp-control/SKILL.md`** — Cascada de descubrimiento LAN de 4 niveles (`:8060` + SSDP + ARP + `/24`), `ecp-setting-mode` (`HTTP 403`), energía discreta + WoWLAN UDP `:9`/`:7`, volumen real `0–100%` con delta cancelable, teclado UTF-8 `Lit_`, `KeyHoldWatchdog` `2.5 s`, `HomeScreenGuard` Roku OS 16 y `tvin`/ATSC/deep-links.
 - **`.agents/skills/firetv-lightning-adb-control/SKILL.md`** — Descubrimiento y wake DIAL (`:8009`), filtrado de dispositivos no-Amazon, Lightning `HTTPS :8080` con PIN de 4 dígitos y cuerpo vacío estricto (`Content-Length: 0`), íconos `appsV2` (`tvIconArt` en Fire OS 7), ADB puro en Rust (`:5555` RSA-2048 mincrypt) y consideraciones de hardware/Vega OS.
 - **`.agents/skills/lg-webos-ssap-control/SKILL.md`** — Descubrimiento SSDP + auto-MAC por ARP, `WSS :3001` obligatorio con auto-sanación frente a resets `:3000` (`10054`), manifiesto sin firmas heredadas para firmware 2024–2026 (`PROMPT` y `PIN` de 8 dígitos), suscripciones push 0-polling, Magic Remote pointer socket (`MENU`, `PAUSE`/`PLAY` dual), Active Standby `1008` y estrategia TLS multiplataforma en Rust.
+- **`.agents/skills/androidtv-remote2-control/SKILL.md`** — Android TV Remote Protocol v2 (`:6467` mTLS + código hex 6 caracteres con verificación SHA-256; `:6466` handshake estricto `RemoteConfigure → RemoteSetActive`, streams lectura/escritura separados, ping/pong automático, campos Protobuf verificados `6/7/8` y `10/12`, prioridad de descubrimiento `:6466`/`:8008` sobre `:8009`, y mapeo de canales/dígitos `0–9`).
 
 ---
 

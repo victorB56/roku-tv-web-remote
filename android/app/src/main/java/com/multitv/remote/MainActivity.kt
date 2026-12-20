@@ -1,0 +1,328 @@
+package com.multitv.remote
+
+import android.graphics.Color as AndroidColor
+import android.os.Bundle
+import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.KeyboardVoice
+import androidx.compose.material.icons.rounded.SettingsRemote
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.multitv.remote.data.model.TvBrand
+import com.multitv.remote.ui.apps.AppsScreen
+import com.multitv.remote.ui.components.EasyAppsCustomizerSheet
+import com.multitv.remote.ui.components.NumpadSheet
+import com.multitv.remote.ui.components.TvPickerSheet
+import com.multitv.remote.ui.components.VideoInputsSheet
+import com.multitv.remote.ui.easy.EasyModeScreen
+import com.multitv.remote.ui.remote.RemoteScreen
+import com.multitv.remote.ui.setup.SetupWizardScreen
+import com.multitv.remote.ui.theme.LocalBrandPalette
+import com.multitv.remote.ui.theme.MultiTvTheme
+import com.multitv.remote.ui.theme.OledBlack
+import com.multitv.remote.ui.theme.TextPrimary
+import com.multitv.remote.ui.theme.TextSecondary
+import com.multitv.remote.ui.voice.VoiceKeyboardScreen
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: MultiTvViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.BLACK),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.BLACK)
+        )
+        setContent {
+            MultiTvAppRoot(viewModel = viewModel)
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        val state = viewModel.uiState.value
+        val hasActiveTv = state.activeDevice != null && !state.showSetupWizard
+        if (hasActiveTv) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_VOLUME_UP -> {
+                    window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.adjustVolumeDelta(delta = 3, fromHardwareButton = true)
+                    return true
+                }
+                KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                    window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.adjustVolumeDelta(delta = -3, fromHardwareButton = true)
+                    return true
+                }
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+}
+
+@Composable
+private fun MultiTvAppRoot(viewModel: MultiTvViewModel) {
+    val state by viewModel.uiState.collectAsState()
+    val activeDevice = state.activeDevice
+    val activeBrand = activeDevice?.brand ?: TvBrand.ANDROID_TV
+
+    var showTvPicker by remember { mutableStateOf(false) }
+    var showInputsSheet by remember { mutableStateOf(false) }
+    var showEasyAppsSheet by remember { mutableStateOf(false) }
+    var showNumpadSheet by remember { mutableStateOf(false) }
+
+    MultiTvTheme(brand = activeBrand) {
+        val palette = LocalBrandPalette.current
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(OledBlack)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            if (state.showSetupWizard || (state.loadedPreferences && activeDevice == null)) {
+                SetupWizardScreen(
+                    discoveredTvs = state.discoveredTvs,
+                    isScanning = state.isScanning,
+                    pairingState = state.pairingState,
+                    canClose = state.preferences.devices.isNotEmpty(),
+                    onScanNetwork = { manualIp -> viewModel.scanNetwork(manualIp) },
+                    onStartPairing = { tv, room, mode -> viewModel.startPairing(tv, room, mode) },
+                    onCompletePairing = { pin -> viewModel.completePairing(pin) },
+                    onResetPairing = { viewModel.resetPairingState() },
+                    onFinish = { easyMode -> viewModel.closeSetupWizard(startInEasyMode = easyMode) },
+                    onCancel = { viewModel.closeSetupWizard(startInEasyMode = state.activeTab == MainTab.EASY) }
+                )
+            } else {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        when (state.activeTab) {
+                            MainTab.REMOTE -> RemoteScreen(
+                                device = activeDevice,
+                                liveState = state.liveState,
+                                dialBuffer = state.dialBuffer,
+                                onOpenTvPicker = { showTvPicker = true },
+                                onTogglePower = { viewModel.togglePower() },
+                                onSendKey = { key, label -> viewModel.sendKey(key, label) },
+                                onSetVolume = { vol -> viewModel.setVolume(vol) },
+                                onToggleMute = { viewModel.toggleMute() },
+                                onMovePointer = { dx, dy -> viewModel.movePointer(dx, dy) },
+                                onClickPointer = { viewModel.clickPointer() },
+                                onDialDigit = { d -> viewModel.dialDigit(d) },
+                                onDialBackspace = { viewModel.backspaceDial() },
+                                onDialSubmit = { viewModel.submitDial() }
+                            )
+
+                            MainTab.APPS -> AppsScreen(
+                                device = activeDevice,
+                                liveState = state.liveState,
+                                apps = state.apps,
+                                onOpenTvPicker = { showTvPicker = true },
+                                onOpenInputsSheet = { showInputsSheet = true },
+                                onLaunchApp = { app -> viewModel.launchApp(app) },
+                                onSwapApps = { a, b -> viewModel.swapApps(a, b) },
+                                onToggleFavorite = { appId -> viewModel.toggleFavorite(appId) }
+                            )
+
+                            MainTab.VOICE -> VoiceKeyboardScreen(
+                                device = activeDevice,
+                                onSendText = { txt -> viewModel.sendText(txt) },
+                                onSendKey = { key, label -> viewModel.sendKey(key, label) }
+                            )
+
+                            MainTab.EASY -> EasyModeScreen(
+                                device = activeDevice,
+                                liveState = state.liveState,
+                                apps = state.apps,
+                                onOpenTvPicker = { showTvPicker = true },
+                                onExitEasyMode = { viewModel.selectTab(MainTab.REMOTE) },
+                                onTogglePower = { viewModel.togglePower() },
+                                onToggleMute = { viewModel.toggleMute() },
+                                onVolumeDelta = { delta -> viewModel.adjustVolumeDelta(delta) },
+                                onSendKey = { key, label -> viewModel.sendKey(key, label) },
+                                onOpenInputsSheet = { showInputsSheet = true },
+                                onOpenNumpadSheet = { showNumpadSheet = true },
+                                onOpenCustomizerSheet = { showEasyAppsSheet = true },
+                                onLaunchApp = { app -> viewModel.launchApp(app) }
+                            )
+                        }
+                    }
+
+                    if (state.activeTab != MainTab.EASY) {
+                        BottomNavigationBar(
+                            activeTab = state.activeTab,
+                            onSelectTab = { viewModel.selectTab(it) }
+                        )
+                    }
+                }
+            }
+
+            // Live Native Toast Pill
+            AnimatedVisibility(
+                visible = !state.toastMessage.isNullOrBlank(),
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 12.dp, start = 20.dp, end = 20.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xF5181822),
+                    border = BorderStroke(1.dp, palette.accent),
+                    shadowElevation = 10.dp
+                ) {
+                    Text(
+                        text = state.toastMessage.orEmpty(),
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                    )
+                }
+            }
+        }
+
+        // 4 Material 3 ModalBottomSheets
+        if (showTvPicker) {
+            TvPickerSheet(
+                devices = state.preferences.devices,
+                activeDeviceId = activeDevice?.id,
+                onSelectDevice = { viewModel.selectDevice(it.id) },
+                onDeleteDevice = { viewModel.removeDevice(it.id) },
+                onAddNewTv = { viewModel.openSetupWizard() },
+                onDismiss = { showTvPicker = false }
+            )
+        }
+
+        if (showInputsSheet) {
+            VideoInputsSheet(
+                inputs = state.inputs,
+                activeInputLabel = state.liveState.activeInput ?: activeDevice?.activeInput,
+                onSelectInput = { viewModel.switchInput(it) },
+                onDismiss = { showInputsSheet = false }
+            )
+        }
+
+        if (showEasyAppsSheet && activeDevice != null) {
+            EasyAppsCustomizerSheet(
+                apps = state.apps,
+                currentLimit = activeDevice.easyAppsLimit,
+                onSelectLimit = { viewModel.setEasyAppsLimit(it) },
+                onMoveApp = { appId, delta -> viewModel.moveAppInOrder(appId, delta) },
+                onToggleHidden = { appId -> viewModel.toggleHiddenApp(appId) },
+                onDismiss = { showEasyAppsSheet = false }
+            )
+        }
+
+        if (showNumpadSheet) {
+            NumpadSheet(
+                dialBuffer = state.dialBuffer,
+                onDigit = { viewModel.dialDigit(it) },
+                onBackspace = { viewModel.backspaceDial() },
+                onSubmit = { viewModel.submitDial() },
+                onDismiss = {
+                    viewModel.clearDial()
+                    showNumpadSheet = false
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun BottomNavigationBar(
+    activeTab: MainTab,
+    onSelectTab: (MainTab) -> Unit
+) {
+    val palette = LocalBrandPalette.current
+    val items = listOf(
+        Triple(MainTab.REMOTE, "Control", Icons.Rounded.SettingsRemote),
+        Triple(MainTab.APPS, "Apps", Icons.Rounded.Apps),
+        Triple(MainTab.VOICE, "Voz", Icons.Rounded.KeyboardVoice),
+        Triple(MainTab.EASY, "Fácil", Icons.Rounded.AccessibilityNew)
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(OledBlack)
+    ) {
+        HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            items.forEach { (tab, label, icon) ->
+                val selected = tab == activeTab
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (selected) palette.accentDim else Color.Transparent)
+                        .clickable { onSelectTab(tab) }
+                        .padding(vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = label,
+                        tint = if (selected) palette.accentBright else TextSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = label,
+                        color = if (selected) TextPrimary else TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
+}

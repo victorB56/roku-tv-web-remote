@@ -1,0 +1,206 @@
+package com.multitv.remote.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.multitv.remote.data.model.TvDevice
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.IOException
+
+private val Context.multiTvDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "multitv_remote_prefs"
+)
+
+data class AppPreferences(
+    val devices: List<TvDevice> = emptyList(),
+    val activeDeviceId: String? = null,
+    val easyModeEnabled: Boolean = false
+) {
+    val activeDevice: TvDevice?
+        get() = devices.firstOrNull { it.id == activeDeviceId } ?: devices.firstOrNull()
+}
+
+class DeviceStore(private val context: Context) {
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        isLenient = true
+    }
+
+    private object Keys {
+        val DEVICES_JSON = stringPreferencesKey("devices_json")
+        val ACTIVE_DEVICE_ID = stringPreferencesKey("active_device_id")
+        val EASY_MODE_ENABLED = booleanPreferencesKey("easy_mode_enabled")
+    }
+
+    val preferencesFlow: Flow<AppPreferences> = context.multiTvDataStore.data
+        .catch { exception ->
+            if (exception is IOException) {
+                emit(emptyPreferences())
+            } else {
+                throw exception
+            }
+        }
+        .map { prefs -> decodePreferences(prefs) }
+
+    suspend fun getPreferences(): AppPreferences = preferencesFlow.first()
+
+    suspend fun upsertDevice(device: TvDevice, setAsActive: Boolean = false) {
+        context.multiTvDataStore.edit { prefs ->
+            val current = decodeDevices(prefs[Keys.DEVICES_JSON]).toMutableList()
+            val index = current.indexOfFirst { it.id == device.id }
+            if (index >= 0) {
+                current[index] = device
+            } else {
+                current.add(device)
+            }
+            prefs[Keys.DEVICES_JSON] = json.encodeToString(current)
+            if (setAsActive || prefs[Keys.ACTIVE_DEVICE_ID].isNullOrBlank()) {
+                prefs[Keys.ACTIVE_DEVICE_ID] = device.id
+            }
+        }
+    }
+
+    suspend fun removeDevice(deviceId: String) {
+        context.multiTvDataStore.edit { prefs ->
+            val updated = decodeDevices(prefs[Keys.DEVICES_JSON]).filterNot { it.id == deviceId }
+            prefs[Keys.DEVICES_JSON] = json.encodeToString(updated)
+            if (prefs[Keys.ACTIVE_DEVICE_ID] == deviceId) {
+                val nextId = updated.firstOrNull()?.id
+                if (nextId != null) {
+                    prefs[Keys.ACTIVE_DEVICE_ID] = nextId
+                } else {
+                    prefs.remove(Keys.ACTIVE_DEVICE_ID)
+                }
+            }
+        }
+    }
+
+    suspend fun setActiveDevice(deviceId: String) {
+        context.multiTvDataStore.edit { prefs ->
+            prefs[Keys.ACTIVE_DEVICE_ID] = deviceId
+        }
+    }
+
+    suspend fun cycleActiveDevice(): TvDevice? {
+        var selected: TvDevice? = null
+        context.multiTvDataStore.edit { prefs ->
+            val devices = decodeDevices(prefs[Keys.DEVICES_JSON])
+            if (devices.isEmpty()) return@edit
+            val currentId = prefs[Keys.ACTIVE_DEVICE_ID]
+            val currentIndex = devices.indexOfFirst { it.id == currentId }
+            val nextIndex = if (currentIndex < 0) 0 else (currentIndex + 1) % devices.size
+            val nextDevice = devices[nextIndex]
+            prefs[Keys.ACTIVE_DEVICE_ID] = nextDevice.id
+            selected = nextDevice
+        }
+        return selected
+    }
+
+    suspend fun setEasyModeEnabled(enabled: Boolean) {
+        context.multiTvDataStore.edit { prefs ->
+            prefs[Keys.EASY_MODE_ENABLED] = enabled
+        }
+    }
+
+    suspend fun updatePairingCredentials(
+        deviceId: String,
+        paired: Boolean,
+        clientKey: String? = null,
+        clientToken: String? = null,
+        mac: String? = null
+    ) {
+        updateDevice(deviceId) { device ->
+            device.copy(
+                paired = paired,
+                clientKey = clientKey ?: device.clientKey,
+                clientToken = clientToken ?: device.clientToken,
+                mac = if (!mac.isNullOrBlank()) mac else device.mac
+            )
+        }
+    }
+
+    suspend fun updateActiveInput(deviceId: String, activeInput: String) {
+        updateDevice(deviceId) { it.copy(activeInput = activeInput) }
+    }
+
+    suspend fun updateAppOrder(deviceId: String, appOrder: List<String>) {
+        updateDevice(deviceId) { it.copy(appOrder = appOrder.distinct()) }
+    }
+
+    suspend fun toggleFavorite(deviceId: String, appId: String) {
+        updateDevice(deviceId) { device ->
+            val next = if (appId in device.favorites) {
+                device.favorites - appId
+            } else {
+                device.favorites + appId
+            }
+            device.copy(favorites = next)
+        }
+    }
+
+    suspend fun setFavorites(deviceId: String, favorites: List<String>) {
+        updateDevice(deviceId) { it.copy(favorites = favorites.distinct()) }
+    }
+
+    suspend fun toggleHiddenApp(deviceId: String, appId: String) {
+        updateDevice(deviceId) { device ->
+            val next = if (appId in device.hiddenApps) {
+                device.hiddenApps - appId
+            } else {
+                device.hiddenApps + appId
+            }
+            device.copy(hiddenApps = next)
+        }
+    }
+
+    suspend fun setHiddenApps(deviceId: String, hiddenApps: List<String>) {
+        updateDevice(deviceId) { it.copy(hiddenApps = hiddenApps.distinct()) }
+    }
+
+    suspend fun setEasyAppsLimit(deviceId: String, limit: Int) {
+        updateDevice(deviceId) { it.copy(easyAppsLimit = limit.coerceAtLeast(0)) }
+    }
+
+    private suspend fun updateDevice(
+        deviceId: String,
+        transform: (TvDevice) -> TvDevice
+    ) {
+        context.multiTvDataStore.edit { prefs ->
+            val current = decodeDevices(prefs[Keys.DEVICES_JSON])
+            val updated = current.map { device ->
+                if (device.id == deviceId) transform(device) else device
+            }
+            prefs[Keys.DEVICES_JSON] = json.encodeToString(updated)
+        }
+    }
+
+    private fun decodePreferences(prefs: Preferences): AppPreferences {
+        val devices = decodeDevices(prefs[Keys.DEVICES_JSON])
+        val activeId = prefs[Keys.ACTIVE_DEVICE_ID]?.takeIf { id ->
+            devices.any { it.id == id }
+        } ?: devices.firstOrNull()?.id
+        return AppPreferences(
+            devices = devices,
+            activeDeviceId = activeId,
+            easyModeEnabled = prefs[Keys.EASY_MODE_ENABLED] ?: false
+        )
+    }
+
+    private fun decodeDevices(raw: String?): List<TvDevice> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching { json.decodeFromString<List<TvDevice>>(raw) }
+            .getOrDefault(emptyList())
+    }
+}

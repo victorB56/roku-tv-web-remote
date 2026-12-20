@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MultiTV Remote</string>
+    <string name="widget_name">MultiTV Control Rápido</string>
+    <string name="widget_description">Control rápido Wi-Fi para tu TV activa: encendido, volumen y accesos directos.</string>
+    <string name="tile_label">Control TV</string>
+</resources>
