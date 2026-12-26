@@ -337,7 +337,13 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
                 }
             } else {
                 val wakeRes = registry.wake(device)
-                val powerRes = registry.sendKey(device, RemoteKey.POWER_ON)
+                // Android TV wake() already sends KEYCODE_WAKEUP (224) + fallback KEYCODE_POWER (26);
+                // calling sendKey(POWER_ON) again would double-trigger wake/power.
+                val powerRes = if (device.brand == TvBrand.ANDROID_TV) {
+                    wakeRes
+                } else {
+                    registry.sendKey(device, RemoteKey.POWER_ON)
+                }
                 if (wakeRes.isSuccess || powerRes.isSuccess) {
                     _uiState.update { it.copy(liveState = it.liveState.copy(poweredOn = true, online = true)) }
                     showToast("Encendiendo ${device.room}...")

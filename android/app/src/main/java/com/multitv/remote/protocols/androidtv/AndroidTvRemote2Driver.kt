@@ -20,7 +20,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -31,6 +30,7 @@ import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.security.KeyFactory
 import java.security.MessageDigest
@@ -191,6 +191,7 @@ class AndroidTvRemote2Driver(
 
         val factory = createLanSslSocketFactory(arrayOf(keyManager))
         val sslSocket = factory.createSocket() as SSLSocket
+        sslSocket.keepAlive = true
         sslSocket.connect(InetSocketAddress(ip, port), 5_000)
         sslSocket.soTimeout = readTimeoutMs
         sslSocket.startHandshake()
@@ -348,15 +349,14 @@ class AndroidTvRemote2Driver(
         var liveState: TvLiveState = TvLiveState(online = true, poweredOn = true)
             private set
 
-        private val outbound = Channel<ByteArray>(Channel.UNLIMITED)
+        private val writeMutex = Mutex()
         private var readerJob: Job? = null
-        private var writerJob: Job? = null
 
         /**
          * STRICT 2-step handshake required by Android TV Remote Protocol v2:
          * 1. Read server's RemoteConfigure -> Write client RemoteConfigure(622)
          * 2. Read server's RemoteSetActive -> Write client RemoteSetActive(622)
-         * ONLY after both steps complete do we spawn the separate reader & writer coroutines.
+         * ONLY after both steps complete do we spawn the reader coroutine.
          */
         fun performStrictHandshakeAndStart() {
             val input = socket.inputStream
@@ -403,30 +403,23 @@ class AndroidTvRemote2Driver(
             }
             AndroidTvProto.writeDelimitedFrame(output, AndroidTvProto.buildRemoteSetActive(AndroidTvProto.REMOTE_ACTIVE_CODE))
 
-            // Handshake complete! Switch to infinite read timeout for persistent push stream
-            socket.soTimeout = 0
+            // Handshake complete! Use periodic read timeout so closed/half-open sockets are detected cleanly
+            socket.soTimeout = 30_000
 
-            // Separate writer coroutine
-            writerJob = scope.launch {
-                try {
-                    for (frame in outbound) {
-                        AndroidTvProto.writeDelimitedFrame(output, frame)
-                    }
-                } catch (_: Throwable) {
-                    shutdown()
-                }
-            }
-
-            // Separate reader coroutine
+            // Reader coroutine handles server push updates and RemotePingRequest(8) -> RemotePingResponse(9)
             readerJob = scope.launch {
                 try {
-                    while (isAlive) {
-                        val frame = AndroidTvProto.readDelimitedFrame(input) ?: break
+                    while (isAlive && !socket.isClosed) {
+                        val frame = try {
+                            AndroidTvProto.readDelimitedFrame(input)
+                        } catch (_: SocketTimeoutException) {
+                            continue
+                        } ?: break
                         val msg = AndroidTvProto.parseRemoteMessage(frame)
                         applyStateUpdate(msg)
-                        // Auto-reply RemotePingRequest(8) -> RemotePingResponse(9)
                         if (msg.pingRequestVal1 != null) {
-                            outbound.trySend(AndroidTvProto.buildRemotePingResponse(msg.pingRequestVal1))
+                            val pong = AndroidTvProto.buildRemotePingResponse(msg.pingRequestVal1)
+                            if (runCatching { sendFrameSync(pong) }.isFailure) break
                         }
                     }
                 } catch (_: Throwable) {
@@ -437,13 +430,27 @@ class AndroidTvRemote2Driver(
             }
         }
 
-        fun sendFrame(frame: ByteArray) {
-            if (!isAlive) throw IOException("Sesión Android TV desconectada")
-            val result = outbound.trySend(frame)
-            if (result.isFailure) {
+        suspend fun sendFrameSync(frame: ByteArray) {
+            if (!isAlive || socket.isClosed || socket.isOutputShutdown) {
                 shutdown()
-                throw IOException("No se pudo encolar comando hacia Android TV")
+                throw IOException("Sesión Android TV desconectada")
             }
+            writeMutex.withLock {
+                if (!isAlive || socket.isClosed) {
+                    shutdown()
+                    throw IOException("Sesión Android TV desconectada")
+                }
+                try {
+                    AndroidTvProto.writeDelimitedFrame(socket.outputStream, frame)
+                } catch (e: Throwable) {
+                    shutdown()
+                    throw IOException("Error escribiendo hacia Android TV: ${e.message}", e)
+                }
+            }
+        }
+
+        fun markPoweredOff() {
+            liveState = liveState.copy(poweredOn = false)
         }
 
         private fun applyStateUpdate(msg: AndroidTvProto.ParsedRemoteMessage) {
@@ -470,21 +477,27 @@ class AndroidTvRemote2Driver(
             isAlive = false
             liveState = liveState.copy(online = false)
             controlSessions.remove(deviceId, this)
-            outbound.close()
             runCatching { socket.close() }
             readerJob?.cancel()
-            writerJob?.cancel()
         }
     }
 
-    private suspend fun getOrConnectControl(device: TvDevice): ControlSession {
-        controlSessions[device.id]?.let { existing ->
-            if (existing.isAlive) return existing
-            existing.shutdown()
+    private suspend fun getOrConnectControl(device: TvDevice, forceFresh: Boolean = false): ControlSession {
+        if (forceFresh) {
+            controlSessions.remove(device.id)?.shutdown()
+        } else {
+            controlSessions[device.id]?.let { existing ->
+                if (existing.isAlive) return existing
+                existing.shutdown()
+            }
         }
         return connectMutex.withLock {
-            controlSessions[device.id]?.let { existing ->
-                if (existing.isAlive) return@withLock existing
+            if (forceFresh) {
+                controlSessions.remove(device.id)?.shutdown()
+            } else {
+                controlSessions[device.id]?.let { existing ->
+                    if (existing.isAlive) return@withLock existing
+                }
             }
             val ip = requirePrivateLanIp(device.ip)
             val socket = openMtlsSocket(ip, AndroidTvProto.CONTROL_PORT, 8_000, verifyTofu = true)
@@ -500,6 +513,24 @@ class AndroidTvRemote2Driver(
         }
     }
 
+    /**
+     * Writes [frame] to the active `:6466` control session; if the TV silently closed the
+     * TCP/TLS stream during standby/sleep, tears down the dead session and reconnects ONCE
+     * automatically using the persisted mTLS client identity (no re-pairing required).
+     */
+    private suspend fun sendWithAutoReconnect(device: TvDevice, frame: ByteArray): ControlSession {
+        val firstSession = getOrConnectControl(device)
+        return try {
+            firstSession.sendFrameSync(frame)
+            firstSession
+        } catch (_: IOException) {
+            firstSession.shutdown()
+            val freshSession = getOrConnectControl(device, forceFresh = true)
+            freshSession.sendFrameSync(frame)
+            freshSession
+        }
+    }
+
     override suspend fun sendKey(device: TvDevice, key: RemoteKey): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -511,18 +542,21 @@ class AndroidTvRemote2Driver(
                     return@runCatching
                 }
                 val keyCode = AndroidTvProto.remoteKeyToAndroidKeyCode(key) ?: return@runCatching
-                val session = getOrConnectControl(device)
-                session.sendFrame(AndroidTvProto.buildRemoteKeyInject(keyCode, AndroidTvProto.DIRECTION_SHORT))
+                val frame = AndroidTvProto.buildRemoteKeyInject(keyCode, AndroidTvProto.DIRECTION_SHORT)
+                val session = sendWithAutoReconnect(device, frame)
+                if (key == RemoteKey.POWER_OFF) {
+                    session.markPoweredOff()
+                }
             }
         }
 
     override suspend fun sendText(device: TvDevice, text: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val session = getOrConnectControl(device)
                 for (ch in text) {
                     val code = charToAndroidKeyCode(ch) ?: continue
-                    session.sendFrame(AndroidTvProto.buildRemoteKeyInject(code, AndroidTvProto.DIRECTION_SHORT))
+                    val frame = AndroidTvProto.buildRemoteKeyInject(code, AndroidTvProto.DIRECTION_SHORT)
+                    sendWithAutoReconnect(device, frame)
                     delay(45L)
                 }
             }
@@ -544,7 +578,8 @@ class AndroidTvRemote2Driver(
 
                 val job = scope.launch {
                     for (i in 0 until steps) {
-                        session.sendFrame(AndroidTvProto.buildRemoteKeyInject(keyCode, AndroidTvProto.DIRECTION_SHORT))
+                        val frame = AndroidTvProto.buildRemoteKeyInject(keyCode, AndroidTvProto.DIRECTION_SHORT)
+                        sendWithAutoReconnect(device, frame)
                         if (i < steps - 1) delay(70L)
                     }
                 }
@@ -564,8 +599,8 @@ class AndroidTvRemote2Driver(
         withContext(Dispatchers.IO) {
             runCatching {
                 val targetLink = AndroidTvProto.resolveLaunchTarget(appId)
-                val session = getOrConnectControl(device)
-                session.sendFrame(AndroidTvProto.buildRemoteAppLinkLaunch(targetLink))
+                sendWithAutoReconnect(device, AndroidTvProto.buildRemoteAppLinkLaunch(targetLink))
+                Unit
             }
         }
 
@@ -575,9 +610,12 @@ class AndroidTvRemote2Driver(
     override suspend fun switchInput(device: TvDevice, inputId: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val session = getOrConnectControl(device)
                 // Send KEYCODE_TV_INPUT (178)
-                session.sendFrame(AndroidTvProto.buildRemoteKeyInject(178, AndroidTvProto.DIRECTION_SHORT))
+                sendWithAutoReconnect(
+                    device,
+                    AndroidTvProto.buildRemoteKeyInject(178, AndroidTvProto.DIRECTION_SHORT)
+                )
+                Unit
             }
         }
 
@@ -598,12 +636,40 @@ class AndroidTvRemote2Driver(
         withContext(Dispatchers.IO) {
             runCatching {
                 val ip = requirePrivateLanIp(device.ip)
+                // Always drop any stale half-open session from before standby
+                controlSessions.remove(device.id)?.shutdown()
                 if (device.mac.isNotBlank()) {
-                    wolSender.sendWakeOnLan(device.mac, ip)
+                    runCatching { wolSender.sendWakeOnLan(device.mac, ip) }
                 }
-                delay(350L)
-                val session = getOrConnectControl(device)
-                session.sendFrame(AndroidTvProto.buildRemoteKeyInject(224, AndroidTvProto.DIRECTION_SHORT))
+
+                // Retry opening a fresh :6466 mTLS session while the TV/STB wakes its network stack
+                var session: ControlSession? = null
+                var lastErr: Throwable? = null
+                for (attempt in 0 until 3) {
+                    if (attempt > 0) delay(500L) else delay(250L)
+                    val res = runCatching { getOrConnectControl(device, forceFresh = true) }
+                    if (res.isSuccess) {
+                        session = res.getOrThrow()
+                        break
+                    } else {
+                        lastErr = res.exceptionOrNull()
+                    }
+                }
+                val activeSession = session
+                    ?: throw (lastErr ?: IOException("Android TV ($ip) no respondió en :6466 al despertar"))
+
+                // Send discrete KEYCODE_WAKEUP (224); if still reported off after 400ms, fallback to KEYCODE_POWER (26)
+                activeSession.sendFrameSync(
+                    AndroidTvProto.buildRemoteKeyInject(224, AndroidTvProto.DIRECTION_SHORT)
+                )
+                delay(400L)
+                if (!activeSession.liveState.poweredOn) {
+                    runCatching {
+                        activeSession.sendFrameSync(
+                            AndroidTvProto.buildRemoteKeyInject(26, AndroidTvProto.DIRECTION_SHORT)
+                        )
+                    }
+                }
             }
         }
 
