@@ -308,11 +308,17 @@ class WebOsSsapDriver(
                 val session = getOrConnectSession(device)
                 val payload = session.request("ssap://com.webos.applicationManager/listLaunchPoints")
                 val points = payload["launchPoints"]?.jsonArray ?: JsonArray(emptyList())
+                val seenIds = HashSet<String>()
                 points.mapNotNull { elem ->
                     val obj = elem.jsonObject
-                    val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                    val title = obj["title"]?.jsonPrimitive?.contentOrNull?.ifBlank { id } ?: id
-                    if (id.startsWith("com.webos.app.hdmi")) return@mapNotNull null
+                    val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: return@mapNotNull null
+                    val idLower = id.lowercase()
+                    if (idLower.startsWith("com.webos.app.hdmi") || idLower == "com.webos.app.home") {
+                        return@mapNotNull null
+                    }
+                    if (!seenIds.add(id)) return@mapNotNull null
+                    val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { id } ?: id
                     val rawLarge = obj["largeIcon"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                     val rawIcon = obj["icon"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                     val pickedIcon = rawLarge.ifBlank { rawIcon }
@@ -338,10 +344,11 @@ class WebOsSsapDriver(
     override suspend fun launchApp(device: TvDevice, appId: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
+                val resolvedId = resolveWebOsAppId(appId)
                 val session = getOrConnectSession(device)
                 session.request(
                     "ssap://system.launcher/launch",
-                    buildJsonObject { put("id", appId) }
+                    buildJsonObject { put("id", resolvedId) }
                 )
                 Unit
             }
@@ -354,10 +361,13 @@ class WebOsSsapDriver(
                 val payload = session.request("ssap://tv/getExternalInputList")
                 val devices = payload["devices"]?.jsonArray ?: JsonArray(emptyList())
                 val fgApp = session.liveState.activeApp.orEmpty()
+                val seenIds = HashSet<String>()
                 devices.mapNotNull { elem ->
                     val obj = elem.jsonObject
-                    val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                    val label = obj["label"]?.jsonPrimitive?.contentOrNull?.ifBlank { id } ?: id
+                    val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: return@mapNotNull null
+                    if (!seenIds.add(id)) return@mapNotNull null
+                    val label = obj["label"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { id } ?: id
                     val appId = obj["appId"]?.jsonPrimitive?.contentOrNull.orEmpty()
                     val connected = obj["connected"]?.jsonPrimitive?.booleanOrNull == true
                     VideoInput(
@@ -374,10 +384,26 @@ class WebOsSsapDriver(
         withContext(Dispatchers.IO) {
             runCatching {
                 val session = getOrConnectSession(device)
-                session.request(
-                    "ssap://tv/switchInput",
-                    buildJsonObject { put("inputId", inputId) }
-                )
+                val trimmed = inputId.trim()
+                val lower = trimmed.lowercase()
+                if (lower == "live_tv" || lower == "livetv" || lower == "com.webos.app.livetv") {
+                    session.request(
+                        "ssap://system.launcher/launch",
+                        buildJsonObject { put("id", "com.webos.app.livetv") }
+                    )
+                } else {
+                    val normalizedInputId = when {
+                        lower.startsWith("com.webos.app.hdmi") ->
+                            "HDMI_${lower.removePrefix("com.webos.app.hdmi")}"
+                        lower.startsWith("com.webos.app.av") ->
+                            "AV_${lower.removePrefix("com.webos.app.av")}"
+                        else -> trimmed
+                    }
+                    session.request(
+                        "ssap://tv/switchInput",
+                        buildJsonObject { put("inputId", normalizedInputId) }
+                    )
+                }
                 Unit
             }
         }
@@ -763,6 +789,19 @@ class WebOsSsapDriver(
     }
 
     companion object {
+        internal fun resolveWebOsAppId(rawId: String): String {
+            val trimmed = rawId.trim()
+            require(trimmed.isNotEmpty()) { "Invalid webOS appId" }
+            return when (trimmed.lowercase()) {
+                "youtube" -> "youtube.leanback.v4"
+                "prime", "primevideo" -> "amazon"
+                "disney", "disneyplus" -> "com.disney.disneyplus-prod"
+                "spotify" -> "spotify-beehive"
+                "live_tv", "livetv" -> "com.webos.app.livetv"
+                else -> trimmed
+            }
+        }
+
         internal fun validatePointerSocketPath(
             socketPath: String,
             expectedIp: String,

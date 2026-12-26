@@ -84,6 +84,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        val state = viewModel.uiState.value
+        if (state.activeDevice != null && !state.showSetupWizard) {
+            viewModel.refreshActiveDeviceState()
+        }
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val state = viewModel.uiState.value
         val appearance = state.preferences.appearance
@@ -199,8 +207,13 @@ private fun MultiTvAppRoot(viewModel: MultiTvViewModel) {
                                 device = activeDevice,
                                 liveState = state.liveState,
                                 apps = state.apps,
+                                isLoading = state.isLoadingApps,
                                 onOpenTvPicker = { showTvPicker = true },
-                                onOpenInputsSheet = { showInputsSheet = true },
+                                onOpenInputsSheet = {
+                                    viewModel.refreshActiveDeviceState()
+                                    showInputsSheet = true
+                                },
+                                onRefresh = { viewModel.refreshActiveDeviceState() },
                                 onLaunchApp = { app -> viewModel.launchApp(app) },
                                 onSwapApps = { a, b -> viewModel.swapApps(a, b) },
                                 onToggleFavorite = { appId -> viewModel.toggleFavorite(appId) }
@@ -261,7 +274,10 @@ private fun MultiTvAppRoot(viewModel: MultiTvViewModel) {
                                 onToggleMute = { viewModel.toggleMute() },
                                 onVolumeDelta = { delta -> viewModel.adjustVolumeDelta(delta) },
                                 onSendKey = { key, label -> viewModel.sendKey(key, label) },
-                                onOpenInputsSheet = { showInputsSheet = true },
+                                onOpenInputsSheet = {
+                                    viewModel.refreshActiveDeviceState()
+                                    showInputsSheet = true
+                                },
                                 onOpenNumpadSheet = { showNumpadSheet = true },
                                 onOpenCustomizerSheet = { showEasyAppsSheet = true },
                                 onLaunchApp = { app -> viewModel.launchApp(app) }

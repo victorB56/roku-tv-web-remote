@@ -24,10 +24,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 class RokuEcpDriver(
@@ -39,7 +41,8 @@ class RokuEcpDriver(
     private val client = createLanOkHttpClient(
         connectTimeoutMs = 3_500L,
         readTimeoutMs = 5_000L,
-        writeTimeoutMs = 5_000L
+        writeTimeoutMs = 5_000L,
+        protocols = listOf(Protocol.HTTP_1_1)
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -140,46 +143,14 @@ class RokuEcpDriver(
             runCatching {
                 val ip = requirePrivateLanIp(device.ip)
                 val xml = httpGet("http://$ip:8060/query/apps")
-                parseRokuApps(xml)
-                    .filter { it.type.equals("appl", ignoreCase = true) }
-                    .map { entry ->
-                        val cleanName = normalizeLabel(entry.name)
-                        val iconUrl = if (isSafePathSegment(entry.id)) {
-                            HttpUrl.Builder()
-                                .scheme("http")
-                                .host(ip)
-                                .port(8060)
-                                .addPathSegments("query/icon")
-                                .addPathSegment(entry.id)
-                                .build()
-                                .toString()
-                        } else {
-                            null
-                        }
-                        TvApp(
-                            id = entry.id,
-                            name = cleanName,
-                            iconUrl = iconUrl,
-                            bgHex = appColorHex(entry.id, cleanName),
-                            abbr = cleanName.take(2).uppercase()
-                        )
-                    }
+                parseRokuAppsCatalog(xml, ip)
             }
         }
 
     override suspend fun launchApp(device: TvDevice, appId: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val ip = requirePrivateLanIp(device.ip)
-                val safeAppId = requireSafePathSegment(appId, "appId")
-                val url = HttpUrl.Builder()
-                    .scheme("http")
-                    .host(ip)
-                    .port(8060)
-                    .addPathSegment("launch")
-                    .addPathSegment(safeAppId)
-                    .build()
-                    .toString()
+                val url = buildRokuLaunchUrl(device.ip, appId)
                 httpPost(url)
             }
         }
@@ -191,28 +162,9 @@ class RokuEcpDriver(
                 val xml = httpGet("http://$ip:8060/query/apps")
                 val activeId = runCatching {
                     val activeXml = httpGet("http://$ip:8060/query/active-app")
-                    Regex("<app[^>]*id=\"([^\"]+)\"").find(activeXml)?.groupValues?.get(1)
+                    extractActiveAppId(activeXml)
                 }.getOrNull()
-
-                val rawInputs = parseRokuApps(xml)
-                    .filter { it.type.equals("tvin", ignoreCase = true) }
-
-                val labelCounts = rawInputs.groupingBy { normalizeLabel(it.name) }.eachCount()
-                rawInputs.map { entry ->
-                    val baseLabel = normalizeLabel(entry.name)
-                    val suffix = entry.id.substringAfter("tvinput.", "").uppercase()
-                    val label = if ((labelCounts[baseLabel] ?: 0) > 1 && suffix.isNotBlank()) {
-                        "$baseLabel ($suffix)"
-                    } else {
-                        baseLabel
-                    }
-                    VideoInput(
-                        id = entry.id,
-                        label = label,
-                        subtitle = suffix,
-                        isActive = entry.id == activeId
-                    )
-                }
+                parseRokuInputsCatalog(xml, activeId)
             }
         }
 
@@ -298,41 +250,49 @@ class RokuEcpDriver(
         }.getOrNull()
     }
 
-    private data class RawRokuApp(val id: String, val type: String, val name: String)
-
-    private fun parseRokuApps(xml: String): List<RawRokuApp> {
-        val regex = Regex("<app([^>]*)>(.*?)</app>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        return regex.findAll(xml).mapNotNull { match ->
-            val attrs = match.groupValues[1]
-            val name = match.groupValues[2]
-            val id = Regex("id=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1) ?: return@mapNotNull null
-            val type = Regex("type=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1) ?: "appl"
-            RawRokuApp(id, type, name)
-        }.toList()
-    }
+    private class HttpStatusException(val code: Int, message: String) : IOException(message)
 
     private fun httpGet(url: String): String {
         val req = Request.Builder().url(url).get().build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
-                throw IOException("Roku ECP GET $url failed with HTTP ${resp.code}")
+                throw HttpStatusException(resp.code, "Roku ECP GET $url failed with HTTP ${resp.code}")
             }
             return resp.body?.string().orEmpty()
         }
     }
 
     private fun httpPost(url: String) {
-        val req = Request.Builder().url(url).post(emptyBody).build()
-        client.newCall(req).execute().use { resp ->
-            if (resp.code == 403) {
-                throw IOException(
-                    "HTTP 403 Forbidden en Roku ECP. Activa Control por aplicaciones móviles → Permisivo en tu Roku TV."
-                )
+        var lastTransient: IOException? = null
+        for (attempt in 0..1) {
+            val builder = Request.Builder().url(url).post(emptyBody)
+            if (attempt > 0) {
+                builder.header("Connection", "close")
             }
-            if (!resp.isSuccessful) {
-                throw IOException("Roku ECP POST $url failed with HTTP ${resp.code}")
+            try {
+                client.newCall(builder.build()).execute().use { resp ->
+                    if (resp.code == 403) {
+                        throw HttpStatusException(
+                            403,
+                            "HTTP 403 Forbidden en Roku ECP. Activa Control por aplicaciones móviles → Permisivo en tu Roku TV."
+                        )
+                    }
+                    if (!resp.isSuccessful) {
+                        throw HttpStatusException(
+                            resp.code,
+                            "Roku ECP POST $url failed with HTTP ${resp.code}"
+                        )
+                    }
+                }
+                return
+            } catch (e: HttpStatusException) {
+                throw e
+            } catch (e: IOException) {
+                lastTransient = e
+                if (attempt == 1) throw e
             }
         }
+        if (lastTransient != null) throw lastTransient
     }
 
     private fun mapKeyToEcp(key: RemoteKey): String? = when (key) {
@@ -387,25 +347,11 @@ class RokuEcpDriver(
         return sb.toString()
     }
 
-    private fun normalizeLabel(raw: String): String = normalizeRokuLabel(raw)
-
     private fun extractXmlTag(xml: String, tag: String): String? =
         Regex("<$tag[^>]*>(.*?)</$tag>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
             .find(xml)?.groupValues?.get(1)?.trim()
 
-    private fun appColorHex(id: String, name: String): String {
-        val lower = name.lowercase()
-        return when {
-            id == "12" || "netflix" in lower -> "#E50914"
-            id == "837" || "youtube" in lower -> "#FF0000"
-            id == "13" || "prime" in lower -> "#00A8E1"
-            id == "291097" || "disney" in lower -> "#113CCF"
-            id == "22297" || "spotify" in lower -> "#1DB954"
-            "max" in lower || "hbo" in lower -> "#5822B4"
-            "vix" in lower -> "#FF5A00"
-            else -> "#3B1D5E"
-        }
-    }
+    internal data class RawRokuApp(val id: String, val type: String, val name: String)
 
     internal data class ParsedRokuActiveApp(
         val activeApp: String?,
@@ -414,8 +360,27 @@ class RokuEcpDriver(
     )
 
     companion object {
+        private val APP_ELEMENT_REGEX = Regex(
+            "<app\\b([^>]*?)(?:/>|>(.*?)</app>)",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        private val ATTR_ID_REGEX = Regex(
+            "\\bid\\s*=\\s*[\"']([^\"']+)[\"']",
+            RegexOption.IGNORE_CASE
+        )
+        private val ATTR_TYPE_REGEX = Regex(
+            "\\btype\\s*=\\s*[\"']([^\"']+)[\"']",
+            RegexOption.IGNORE_CASE
+        )
+        private val ATTR_UI_LOC_REGEX = Regex(
+            "\\bui-location\\s*=\\s*[\"']([^\"']+)[\"']",
+            RegexOption.IGNORE_CASE
+        )
+
         private fun normalizeRokuLabel(raw: String): String =
             raw.replace('\u00A0', ' ')
+                .replace("&#160;", " ")
+                .replace("&nbsp;", " ", ignoreCase = true)
                 .replace("&amp;", "&")
                 .replace("&lt;", "<")
                 .replace("&gt;", ">")
@@ -424,27 +389,168 @@ class RokuEcpDriver(
                 .replace(Regex("\\s+"), " ")
                 .trim()
 
+        private fun appColorHex(id: String, name: String): String {
+            val lower = name.lowercase(Locale.US)
+            return when {
+                id == "12" || "netflix" in lower -> "#E50914"
+                id == "837" || "youtube" in lower -> "#FF0000"
+                id == "13" || "prime" in lower -> "#00A8E1"
+                id == "291097" || "disney" in lower -> "#113CCF"
+                id == "22297" || "spotify" in lower -> "#1DB954"
+                "max" in lower || "hbo" in lower -> "#5822B4"
+                "vix" in lower -> "#FF5A00"
+                else -> "#3B1D5E"
+            }
+        }
+
+        internal fun parseRokuAppsXml(xml: String): List<RawRokuApp> {
+            return APP_ELEMENT_REGEX.findAll(xml).mapNotNull { match ->
+                val attrs = match.groupValues[1]
+                val name = match.groupValues[2]
+                val id = ATTR_ID_REGEX.find(attrs)?.groupValues?.get(1)?.trim()
+                    ?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                val type = ATTR_TYPE_REGEX.find(attrs)?.groupValues?.get(1)?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: if (id.startsWith("tvinput.", ignoreCase = true)) "tvin" else "appl"
+                RawRokuApp(id, type, name)
+            }.toList()
+        }
+
+        internal fun isRokuInputEntry(id: String, type: String): Boolean =
+            type.equals("tvin", ignoreCase = true) || id.startsWith("tvinput.", ignoreCase = true)
+
+        internal fun formatRokuInputLabel(id: String, rawName: String): String {
+            val cleaned = normalizeRokuLabel(rawName)
+            val idLower = id.trim().lowercase(Locale.US)
+            if (idLower.startsWith("tvinput.hdmi")) {
+                val portNum = idLower.removePrefix("tvinput.hdmi").trim()
+                val portLabel = if (portNum.isNotEmpty()) "HDMI $portNum" else "HDMI"
+                if (cleaned.isEmpty() || cleaned.equals(portLabel, ignoreCase = true)) {
+                    return portLabel
+                }
+                if (cleaned.lowercase(Locale.US).startsWith(portLabel.lowercase(Locale.US))) {
+                    return cleaned
+                }
+                return "$portLabel · $cleaned"
+            }
+            return when (idLower) {
+                "tvinput.cvbs", "tvinput.av1" -> {
+                    if (cleaned.isEmpty() || cleaned.equals("AV", ignoreCase = true)) {
+                        "AV"
+                    } else {
+                        "AV · $cleaned"
+                    }
+                }
+                "tvinput.dtv" -> cleaned.ifEmpty { "TV en vivo" }
+                else -> cleaned.ifEmpty { id.substringAfter("tvinput.", id).uppercase(Locale.US) }
+            }
+        }
+
+        internal fun parseRokuAppsCatalog(xml: String, deviceIp: String): List<TvApp> {
+            val ip = requirePrivateLanIp(deviceIp)
+            val seenIds = HashSet<String>()
+            return parseRokuAppsXml(xml)
+                .filter { entry ->
+                    !isRokuInputEntry(entry.id, entry.type) &&
+                        (entry.type.equals("appl", ignoreCase = true) || entry.type.isBlank())
+                }
+                .mapNotNull { entry ->
+                    if (!seenIds.add(entry.id)) return@mapNotNull null
+                    val cleanName = normalizeRokuLabel(entry.name).ifBlank { entry.id }
+                    val iconUrl = if (isSafePathSegment(entry.id)) {
+                        HttpUrl.Builder()
+                            .scheme("http")
+                            .host(ip)
+                            .port(8060)
+                            .addPathSegments("query/icon")
+                            .addPathSegment(entry.id)
+                            .build()
+                            .toString()
+                    } else {
+                        null
+                    }
+                    TvApp(
+                        id = entry.id,
+                        name = cleanName,
+                        iconUrl = iconUrl,
+                        bgHex = appColorHex(entry.id, cleanName),
+                        abbr = cleanName.take(2).uppercase(Locale.US)
+                    )
+                }
+        }
+
+        internal fun parseRokuInputsCatalog(xml: String, activeId: String? = null): List<VideoInput> {
+            val seenIds = HashSet<String>()
+            return parseRokuAppsXml(xml)
+                .filter { isRokuInputEntry(it.id, it.type) }
+                .mapNotNull { entry ->
+                    val dedupeKey = entry.id.lowercase(Locale.US)
+                    if (!seenIds.add(dedupeKey)) return@mapNotNull null
+                    val suffix = entry.id.substringAfter("tvinput.", "").uppercase(Locale.US)
+                    val label = formatRokuInputLabel(entry.id, entry.name)
+                    VideoInput(
+                        id = entry.id,
+                        label = label,
+                        subtitle = suffix,
+                        isActive = activeId != null && entry.id.equals(activeId, ignoreCase = true)
+                    )
+                }
+        }
+
+        internal fun resolveRokuLaunchId(rawId: String): String {
+            val trimmed = rawId.trim()
+            val mapped = when (trimmed.lowercase(Locale.US)) {
+                "hdmi_1", "hdmi1" -> "tvinput.hdmi1"
+                "hdmi_2", "hdmi2" -> "tvinput.hdmi2"
+                "hdmi_3", "hdmi3" -> "tvinput.hdmi3"
+                "hdmi_4", "hdmi4" -> "tvinput.hdmi4"
+                "av_1", "av1", "av" -> "tvinput.cvbs"
+                "live_tv", "livetv", "dtv" -> "tvinput.dtv"
+                "netflix" -> "12"
+                "youtube" -> "837"
+                "prime", "primevideo" -> "13"
+                "disney", "disneyplus" -> "291097"
+                "spotify" -> "22297"
+                "crunchyroll" -> "2595"
+                else -> trimmed
+            }
+            return requireSafePathSegment(mapped, "appId")
+        }
+
+        internal fun buildRokuLaunchUrl(deviceIp: String, appId: String): String {
+            val ip = requirePrivateLanIp(deviceIp)
+            val safeAppId = resolveRokuLaunchId(appId)
+            return HttpUrl.Builder()
+                .scheme("http")
+                .host(ip)
+                .port(8060)
+                .addPathSegment("launch")
+                .addPathSegment(safeAppId)
+                .build()
+                .toString()
+        }
+
+        private fun extractActiveAppId(xml: String?): String? {
+            if (xml.isNullOrBlank()) return null
+            val activeMatch = APP_ELEMENT_REGEX.find(xml) ?: return null
+            return ATTR_ID_REGEX.find(activeMatch.groupValues[1])?.groupValues?.get(1)?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        }
+
         internal fun parseRokuActiveAppXml(xml: String?): ParsedRokuActiveApp {
             if (xml.isNullOrBlank()) {
                 return ParsedRokuActiveApp(activeApp = null, activeInput = null, isHomeScreen = true)
             }
-            val activeMatch = Regex(
-                "<app([^>]*)>(.*?)</app>",
-                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
-            ).find(xml)
+            val activeMatch = APP_ELEMENT_REGEX.find(xml)
                 ?: return ParsedRokuActiveApp(activeApp = null, activeInput = null, isHomeScreen = true)
 
             val attrs = activeMatch.groupValues[1]
             val activeName = normalizeRokuLabel(activeMatch.groupValues[2])
-            val activeId = Regex("id=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
-                .find(attrs)?.groupValues?.get(1)?.trim().orEmpty()
-            val activeType = Regex("type=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
-                .find(attrs)?.groupValues?.get(1)?.trim().orEmpty()
-            val uiLocation = Regex("ui-location=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
-                .find(attrs)?.groupValues?.get(1)?.trim().orEmpty()
+            val activeId = ATTR_ID_REGEX.find(attrs)?.groupValues?.get(1)?.trim().orEmpty()
+            val activeType = ATTR_TYPE_REGEX.find(attrs)?.groupValues?.get(1)?.trim().orEmpty()
+            val uiLocation = ATTR_UI_LOC_REGEX.find(attrs)?.groupValues?.get(1)?.trim().orEmpty()
 
-            val isInput = activeType.equals("tvin", ignoreCase = true) ||
-                activeId.startsWith("tvinput.", ignoreCase = true)
+            val isInput = isRokuInputEntry(activeId, activeType)
             val isHome = activeId.isBlank() ||
                 activeType.equals("home", ignoreCase = true) ||
                 uiLocation.equals("home", ignoreCase = true) ||
@@ -454,7 +560,7 @@ class RokuEcpDriver(
 
             return ParsedRokuActiveApp(
                 activeApp = if (!isInput) activeName.ifBlank { null } else null,
-                activeInput = if (isInput) activeName.ifBlank { activeId } else null,
+                activeInput = if (isInput) formatRokuInputLabel(activeId, activeName) else null,
                 isHomeScreen = isHome
             )
         }

@@ -13,6 +13,7 @@ import com.multitv.remote.data.model.TvBrand
 import com.multitv.remote.data.model.TvDevice
 import com.multitv.remote.data.model.TvLiveState
 import com.multitv.remote.protocols.androidtv.AndroidTvProto
+import com.multitv.remote.protocols.firetv.FireTvLightningDriver
 import com.multitv.remote.protocols.roku.RokuEcpDriver
 import com.multitv.remote.protocols.webos.WebOsSsapDriver
 import kotlinx.serialization.json.int
@@ -255,12 +256,12 @@ class ProtocolTests {
         val hdmiXml = """
             <?xml version="1.0" encoding="UTF-8" ?>
             <active-app>
-                <app id="tvinput.hdmi2" type="tvin" version="1.0.0" ui-location="tvinput.hdmi2">Amazon Fire T</app>
+                <app id="tvinput.hdmi2" type="tvin" version="1.0.0" ui-location="tvinput.hdmi2">Streaming Stick</app>
             </active-app>
         """.trimIndent()
         val parsedHdmi = RokuEcpDriver.parseRokuActiveAppXml(hdmiXml)
         assertFalse(parsedHdmi.isHomeScreen)
-        assertEquals("Amazon Fire T", parsedHdmi.activeInput)
+        assertEquals("HDMI 2 · Streaming Stick", parsedHdmi.activeInput)
         assertEquals(null, parsedHdmi.activeApp)
 
         val homeLegacyXml = "<active-app><app>Roku</app></active-app>"
@@ -510,5 +511,171 @@ class ProtocolTests {
         // Malformed or undecryptable enc:v1 blobs fail closed to empty string without throwing
         assertEquals("", SecretVault.decryptSecret("enc:v1:not-valid-base64"))
         assertEquals("", SecretVault.decryptSecret("enc:v1:AAAA:BBBB"))
+    }
+
+    @Test
+    fun rokuAppsAndInputsXml_parsesAllThreeHdmiInputsWithVariationsAndAllRegularApps() {
+        val anonymizedXml = """
+            <?xml version="1.0" encoding="UTF-8" ?>
+            <apps>
+                <app id="tvinput.hdmi1" type="tvin" version="1.0.0">HDMI&#160;1&#160;(ARC)</app>
+                <app id="tvinput.hdmi2" type="tvin" version="1.0.0">Streaming Stick</app>
+                <app id="tvinput.hdmi3" subtype="custom" type="tvin" version="1.0.0">Streaming Stick</app>
+                <app id="tvinput.cvbs" type="tvin" version="1.0.0">AV</app>
+                <app id="tvinput.dtv" type="tvin" version="1.0.0">TV${'\u00A0'}en${'\u00A0'}vivo</app>
+                <app id="12" type="appl" version="5.0.1">Netflix</app>
+                <app id="837" subtype="ndka" type="appl" version="2.23">YouTube</app>
+                <app id="13" type="appl" version="16.0">Prime Video</app>
+                <app id="291097" type="appl" version="1.69">Disney Plus</app>
+                <app id="41468" type="appl" version="3.14">Tubi - Free Movies &amp; TV</app>
+            </apps>
+        """.trimIndent()
+
+        val inputs = RokuEcpDriver.parseRokuInputsCatalog(anonymizedXml, activeId = "tvinput.hdmi3")
+        assertEquals(5, inputs.size)
+        assertEquals(
+            listOf("tvinput.hdmi1", "tvinput.hdmi2", "tvinput.hdmi3", "tvinput.cvbs", "tvinput.dtv"),
+            inputs.map { it.id }
+        )
+        assertEquals("HDMI 1 (ARC)", inputs[0].label)
+        assertEquals("HDMI 2 · Streaming Stick", inputs[1].label)
+        assertEquals("HDMI 3 · Streaming Stick", inputs[2].label)
+        assertEquals("AV", inputs[3].label)
+        assertEquals("TV en vivo", inputs[4].label)
+        assertFalse(inputs[1].isActive)
+        assertTrue(inputs[2].isActive)
+
+        val apps = RokuEcpDriver.parseRokuAppsCatalog(anonymizedXml, deviceIp = "192.168.10.20")
+        assertEquals(5, apps.size)
+        assertEquals(listOf("12", "837", "13", "291097", "41468"), apps.map { it.id })
+        assertEquals("http://192.168.10.20:8060/query/icon/12", apps[0].iconUrl)
+        assertEquals("Tubi - Free Movies & TV", apps[4].name)
+
+        // Edge variations: self-closing tag, missing type="tvin" on tvinput.hdmi3, single quotes, duplicate id
+        val edgeXml = """
+            <apps>
+                <app id='tvinput.hdmi1' type='tvin'>HDMI 1</app>
+                <app id="tvinput.hdmi2" type="tvin" />
+                <app id="tvinput.hdmi3" version="1.0.0">Game Console</app>
+                <app id="tvinput.hdmi3" type="tvin">Duplicate Ignored</app>
+                <app id="837" subtype="ndka">YouTube</app>
+            </apps>
+        """.trimIndent()
+        val edgeInputs = RokuEcpDriver.parseRokuInputsCatalog(edgeXml)
+        assertEquals(listOf("tvinput.hdmi1", "tvinput.hdmi2", "tvinput.hdmi3"), edgeInputs.map { it.id })
+        assertEquals("HDMI 1", edgeInputs[0].label)
+        assertEquals("HDMI 2", edgeInputs[1].label)
+        assertEquals("HDMI 3 · Game Console", edgeInputs[2].label)
+
+        val edgeApps = RokuEcpDriver.parseRokuAppsCatalog(edgeXml, deviceIp = "192.168.10.20")
+        assertEquals(listOf("837"), edgeApps.map { it.id })
+    }
+
+    @Test
+    fun launchAppAndSwitchInput_resolvesAllBrandsAndBlocksPathTraversal() {
+        // Roku numeric IDs, TV inputs, and legacy/fallback alias normalization
+        assertEquals(
+            "http://192.168.10.20:8060/launch/12",
+            RokuEcpDriver.buildRokuLaunchUrl("192.168.10.20", "12")
+        )
+        assertEquals(
+            "http://192.168.10.20:8060/launch/12",
+            RokuEcpDriver.buildRokuLaunchUrl("192.168.10.20", "netflix")
+        )
+        assertEquals(
+            "http://192.168.10.20:8060/launch/837",
+            RokuEcpDriver.buildRokuLaunchUrl("192.168.10.20", "youtube")
+        )
+        assertEquals(
+            "http://192.168.10.20:8060/launch/tvinput.hdmi1",
+            RokuEcpDriver.buildRokuLaunchUrl("192.168.10.20", "tvinput.hdmi1")
+        )
+        assertEquals(
+            "http://192.168.10.20:8060/launch/tvinput.hdmi2",
+            RokuEcpDriver.buildRokuLaunchUrl("192.168.10.20", "HDMI_2")
+        )
+        assertEquals(
+            "http://192.168.10.20:8060/launch/tvinput.hdmi3",
+            RokuEcpDriver.buildRokuLaunchUrl("192.168.10.20", "tvinput.hdmi3")
+        )
+        assertEquals(
+            "http://192.168.10.20:8060/launch/tvinput.dtv",
+            RokuEcpDriver.buildRokuLaunchUrl("192.168.10.20", "LIVE_TV")
+        )
+
+        // Path traversal / injection / non-RFC-1918 IP MUST still be rejected
+        for (badId in listOf("../keypress/PowerOff", "12/evil", "12?foo=bar", "12#frag", "")) {
+            try {
+                RokuEcpDriver.buildRokuLaunchUrl("192.168.10.20", badId)
+                fail("Expected IllegalArgumentException for Roku bad appId: $badId")
+            } catch (_: IllegalArgumentException) {
+                // Expected
+            }
+        }
+        try {
+            RokuEcpDriver.buildRokuLaunchUrl("8.8.8.8", "12")
+            fail("Expected IllegalArgumentException for public IP")
+        } catch (_: IllegalArgumentException) {
+            // Expected
+        }
+
+        // LG webOS IDs & fallback aliases
+        assertEquals("netflix", WebOsSsapDriver.resolveWebOsAppId("netflix"))
+        assertEquals("youtube.leanback.v4", WebOsSsapDriver.resolveWebOsAppId("youtube"))
+        assertEquals("amazon", WebOsSsapDriver.resolveWebOsAppId("prime"))
+        assertEquals("com.disney.disneyplus-prod", WebOsSsapDriver.resolveWebOsAppId("disney"))
+        assertEquals("spotify-beehive", WebOsSsapDriver.resolveWebOsAppId("spotify"))
+        assertEquals("com.webos.app.livetv", WebOsSsapDriver.resolveWebOsAppId("LIVE_TV"))
+
+        // Fire TV appsV2 parsing (prefers packageName & appName & tvIconArt/iconArtUri) and launch URL
+        val fireJson = """
+            [
+                {
+                    "appId": "B005ZXWMUS",
+                    "packageName": "com.netflix.ninja",
+                    "appName": "Netflix",
+                    "tvIconArt": "https://m.media-amazon.com/images/I/netflix.png"
+                },
+                {
+                    "packageName": "com.amazon.firetv.youtube",
+                    "appName": "YouTube",
+                    "iconArtUri": "/v1/FireTV/icon/yt.png"
+                },
+                {
+                    "packageName": "com.evil.ssrf",
+                    "appName": "Blocked Icon",
+                    "tvIconArt": "https://evil.example.com/icon.png"
+                }
+            ]
+        """.trimIndent()
+        val fireApps = FireTvLightningDriver.parseAppsV2Json(fireJson, "192.168.10.30")
+        assertEquals(3, fireApps.size)
+        assertEquals("com.netflix.ninja", fireApps[0].id)
+        assertEquals("Netflix", fireApps[0].name)
+        assertEquals("https://m.media-amazon.com/images/I/netflix.png", fireApps[0].iconUrl)
+        assertEquals("com.amazon.firetv.youtube", fireApps[1].id)
+        assertEquals("https://192.168.10.30:8080/v1/FireTV/icon/yt.png", fireApps[1].iconUrl)
+        assertEquals(null, fireApps[2].iconUrl)
+
+        assertEquals(
+            "https://192.168.10.30:8080/v1/FireTV/app/com.netflix.ninja",
+            FireTvLightningDriver.buildLaunchAppUrl("192.168.10.30", "com.netflix.ninja")
+        )
+        assertEquals(
+            "https://192.168.10.30:8080/v1/FireTV/app/com.amazon.firetv.youtube",
+            FireTvLightningDriver.buildLaunchAppUrl("192.168.10.30", "youtube")
+        )
+        try {
+            FireTvLightningDriver.buildLaunchAppUrl("192.168.10.30", "../pin/display")
+            fail("Expected IllegalArgumentException for Fire TV path traversal")
+        } catch (_: IllegalArgumentException) {
+            // Expected
+        }
+
+        // Android TV App Links & package-name fallback resolution
+        assertEquals("https://www.youtube.com", AndroidTvProto.resolveLaunchTarget("https://www.youtube.com"))
+        assertEquals("https://www.youtube.com", AndroidTvProto.resolveLaunchTarget("com.google.android.youtube.tv"))
+        assertEquals("https://www.netflix.com/title", AndroidTvProto.resolveLaunchTarget("com.netflix.ninja"))
+        assertEquals("https://www.primevideo.com", AndroidTvProto.resolveLaunchTarget("com.amazon.amazonvideo.livingroom"))
     }
 }

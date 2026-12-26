@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DragIndicator
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Input
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
@@ -75,8 +76,10 @@ fun AppsScreen(
     device: TvDevice?,
     liveState: TvLiveState,
     apps: List<TvApp>,
+    isLoading: Boolean = false,
     onOpenTvPicker: () -> Unit,
     onOpenInputsSheet: () -> Unit,
+    onRefresh: () -> Unit = {},
     onLaunchApp: (TvApp) -> Unit,
     onSwapApps: (String, String) -> Unit,
     onToggleFavorite: (String) -> Unit
@@ -126,15 +129,33 @@ fun AppsScreen(
                 modifier = Modifier.weight(1f)
             )
             Surface(
+                onClick = onRefresh,
+                shape = CircleShape,
+                color = palette.controlSurface,
+                border = BorderStroke(1.dp, palette.border.copy(alpha = 0.6f))
+            ) {
+                Box(
+                    modifier = Modifier.size(38.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Actualizar apps y entradas",
+                        tint = if (isLoading) palette.accentBright else palette.textPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Surface(
                 onClick = {
                     reorderMode = !reorderMode
                     swapSourceId = null
                 },
                 shape = RoundedCornerShape(999.dp),
-                color = if (reorderMode) palette.accent else Color(0xFF18181F),
+                color = if (reorderMode) palette.accent else palette.controlSurface,
                 border = BorderStroke(
                     1.dp,
-                    if (reorderMode) Color.White.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.16f)
+                    if (reorderMode) palette.accentBright else palette.border.copy(alpha = 0.6f)
                 )
             ) {
                 Row(
@@ -145,12 +166,12 @@ fun AppsScreen(
                     Icon(
                         imageVector = if (reorderMode) Icons.Rounded.Check else Icons.Rounded.Edit,
                         contentDescription = null,
-                        tint = Color.White,
+                        tint = if (reorderMode) palette.onAccent else palette.textPrimary,
                         modifier = Modifier.size(15.dp)
                     )
                     Text(
                         text = if (reorderMode) "Listo" else "Ordenar",
-                        color = Color.White,
+                        color = if (reorderMode) palette.onAccent else palette.textPrimary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.ExtraBold
                     )
@@ -244,12 +265,12 @@ fun AppsScreen(
                 singleLine = true,
                 shape = RoundedCornerShape(999.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = Color(0xFF14141B),
-                    unfocusedContainerColor = Color(0xFF14141B),
+                    focusedContainerColor = palette.controlSurface,
+                    unfocusedContainerColor = palette.controlSurface,
                     focusedBorderColor = palette.accent,
-                    unfocusedBorderColor = Color.White.copy(alpha = 0.12f),
-                    focusedTextColor = TextPrimary,
-                    unfocusedTextColor = TextPrimary
+                    unfocusedBorderColor = palette.border.copy(alpha = 0.55f),
+                    focusedTextColor = palette.textPrimary,
+                    unfocusedTextColor = palette.textPrimary
                 ),
                 modifier = Modifier.weight(1f)
             )
@@ -258,7 +279,7 @@ fun AppsScreen(
                 selected = !onlyFavorites,
                 selectedColor = palette.accentDim,
                 selectedBorder = palette.accent,
-                selectedText = Color.White,
+                selectedText = if (palette.isLight) palette.accent else Color.White,
                 onClick = { onlyFavorites = false }
             )
             FilterChipButton(
@@ -388,11 +409,12 @@ private fun FilterChipButton(
     selectedText: Color,
     onClick: () -> Unit
 ) {
+    val palette = LocalBrandPalette.current
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(999.dp),
-        color = if (selected) selectedColor else Color(0xFF14141B),
-        border = BorderStroke(1.dp, if (selected) selectedBorder else Color.White.copy(alpha = 0.12f))
+        color = if (selected) selectedColor else palette.controlSurface,
+        border = BorderStroke(1.dp, if (selected) selectedBorder else palette.border.copy(alpha = 0.55f))
     ) {
         Text(
             text = label,
@@ -419,13 +441,13 @@ private fun AppLauncherTile(
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(20.dp),
-        color = if (isSwapSource) Color.White.copy(alpha = 0.15f) else Color(0xFF14141B),
+        color = if (isSwapSource) palette.accentDim else palette.controlSurface,
         border = BorderStroke(
             width = if (isSwapSource) 2.dp else 1.dp,
             color = when {
                 isSwapSource -> palette.accent
-                reorderMode -> Color.White.copy(alpha = 0.2f)
-                else -> Color.White.copy(alpha = 0.08f)
+                reorderMode -> palette.border
+                else -> palette.border.copy(alpha = 0.5f)
             }
         ),
         modifier = modifier

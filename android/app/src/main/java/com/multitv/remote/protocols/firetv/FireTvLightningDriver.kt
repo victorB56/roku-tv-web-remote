@@ -215,39 +215,7 @@ class FireTvLightningDriver(
                         throw IOException("Fire TV appsV2 falló con HTTP ${resp.code}")
                     }
                     val raw = resp.body?.string().orEmpty()
-                    val root = json.parseToJsonElement(raw)
-                    val array: JsonArray = when (root) {
-                        is JsonArray -> root
-                        else -> root.jsonObject["apps"]?.jsonArray
-                            ?: root.jsonObject["applications"]?.jsonArray
-                            ?: JsonArray(emptyList())
-                    }
-
-                    array.mapNotNull { elem ->
-                        val obj = elem.jsonObject
-                        val pkg = obj["appId"]?.jsonPrimitive?.contentOrNull
-                            ?: obj["packageName"]?.jsonPrimitive?.contentOrNull
-                            ?: obj["id"]?.jsonPrimitive?.contentOrNull
-                            ?: return@mapNotNull null
-                        val name = obj["name"]?.jsonPrimitive?.contentOrNull
-                            ?: obj["label"]?.jsonPrimitive?.contentOrNull
-                            ?: pkg
-                        // Fire OS 7 trap: check tvIconArt FIRST, then iconArt / icon
-                        val rawIcon = obj["tvIconArt"]?.jsonPrimitive?.contentOrNull?.trim()
-                            ?: obj["iconArt"]?.jsonPrimitive?.contentOrNull?.trim()
-                            ?: obj["icon"]?.jsonPrimitive?.contentOrNull?.trim()
-                        val iconUrl = rawIcon?.takeIf {
-                            isAllowedDeviceIconUrl(it, ip, allowAmazonCdn = true)
-                        }
-
-                        TvApp(
-                            id = pkg,
-                            name = name,
-                            iconUrl = iconUrl,
-                            bgHex = fireAppColorHex(pkg, name),
-                            abbr = name.take(2).uppercase()
-                        )
-                    }
+                    parseAppsV2Json(raw, ip)
                 }
             }
         }
@@ -257,15 +225,7 @@ class FireTvLightningDriver(
             runCatching {
                 val ip = requirePrivateLanIp(device.ip)
                 val token = requireClientToken(device)
-                val safePkg = requireSafePathSegment(appId, "packageName")
-                val url = HttpUrl.Builder()
-                    .scheme("https")
-                    .host(ip)
-                    .port(8080)
-                    .addPathSegments("v1/FireTV/app")
-                    .addPathSegment(safePkg)
-                    .build()
-                    .toString()
+                val url = buildLaunchAppUrl(ip, appId)
                 executeEmptyPost(url, token)
             }
         }
@@ -371,21 +331,96 @@ class FireTvLightningDriver(
         else -> null
     }
 
-    private fun fireAppColorHex(pkg: String, name: String): String {
-        val lower = "$pkg $name".lowercase()
-        return when {
-            "netflix" in lower -> "#E50914"
-            "youtube" in lower -> "#FF0000"
-            "amazon" in lower || "prime" in lower -> "#00A8E1"
-            "disney" in lower -> "#113CCF"
-            "spotify" in lower -> "#1DB954"
-            "max" in lower || "hbo" in lower -> "#5822B4"
-            else -> "#9A3412"
-        }
-    }
-
     companion object {
         const val LIGHTNING_API_KEY = "0987654321"
         const val LIGHTNING_USER_AGENT = "okhttp/4.10.0"
+
+        private val parserJson = Json { ignoreUnknownKeys = true }
+
+        internal fun resolveFireTvPackage(rawId: String): String {
+            val trimmed = rawId.trim()
+            val mapped = when (trimmed.lowercase()) {
+                "netflix" -> "com.netflix.ninja"
+                "youtube" -> "com.amazon.firetv.youtube"
+                "prime", "primevideo" -> "com.amazon.amazonvideo.livingroom"
+                "disney", "disneyplus" -> "com.disney.disneyplus"
+                "spotify" -> "com.spotify.tv.android"
+                "crunchyroll" -> "com.crunchyroll.crunchyroid"
+                else -> trimmed
+            }
+            return requireSafePathSegment(mapped, "packageName")
+        }
+
+        internal fun buildLaunchAppUrl(deviceIp: String, appId: String): String {
+            val ip = requirePrivateLanIp(deviceIp)
+            val safePkg = resolveFireTvPackage(appId)
+            return HttpUrl.Builder()
+                .scheme("https")
+                .host(ip)
+                .port(8080)
+                .addPathSegments("v1/FireTV/app")
+                .addPathSegment(safePkg)
+                .build()
+                .toString()
+        }
+
+        internal fun parseAppsV2Json(raw: String, deviceIp: String): List<TvApp> {
+            val ip = requirePrivateLanIp(deviceIp)
+            val root = runCatching { parserJson.parseToJsonElement(raw) }.getOrNull() ?: return emptyList()
+            val array: JsonArray = when (root) {
+                is JsonArray -> root
+                else -> root.jsonObject["apps"]?.jsonArray
+                    ?: root.jsonObject["applications"]?.jsonArray
+                    ?: JsonArray(emptyList())
+            }
+            val seenIds = HashSet<String>()
+            return array.mapNotNull { elem ->
+                val obj = runCatching { elem.jsonObject }.getOrNull() ?: return@mapNotNull null
+                val pkg = obj["packageName"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: obj["appId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: obj["id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return@mapNotNull null
+                if (!seenIds.add(pkg)) return@mapNotNull null
+                val name = obj["appName"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: obj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: obj["label"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: pkg
+                // Fire OS 7/8 trap: check tvIconArt FIRST, then iconArtUri / iconArt / iconUrl / iconUri / icon
+                val rawIcon = obj["tvIconArt"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: obj["iconArtUri"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: obj["iconArt"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: obj["iconUrl"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: obj["iconUri"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: obj["icon"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                val candidateIcon = when {
+                    rawIcon == null -> null
+                    rawIcon.startsWith("https://") || rawIcon.startsWith("http://") -> rawIcon
+                    rawIcon.startsWith("/") -> "https://$ip:8080$rawIcon"
+                    else -> null
+                }
+                val iconUrl = candidateIcon?.takeIf {
+                    isAllowedDeviceIconUrl(it, ip, allowAmazonCdn = true)
+                }
+
+                val lower = "$pkg $name".lowercase()
+                val bgHex = when {
+                    "netflix" in lower -> "#E50914"
+                    "youtube" in lower -> "#FF0000"
+                    "amazon" in lower || "prime" in lower -> "#00A8E1"
+                    "disney" in lower -> "#113CCF"
+                    "spotify" in lower -> "#1DB954"
+                    "max" in lower || "hbo" in lower -> "#5822B4"
+                    else -> "#9A3412"
+                }
+
+                TvApp(
+                    id = pkg,
+                    name = name,
+                    iconUrl = iconUrl,
+                    bgHex = bgHex,
+                    abbr = name.take(2).uppercase()
+                )
+            }
+        }
     }
 }

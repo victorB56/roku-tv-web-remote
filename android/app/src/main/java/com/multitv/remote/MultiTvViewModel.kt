@@ -23,6 +23,7 @@ import com.multitv.remote.data.model.VideoInput
 import com.multitv.remote.protocols.PairingMode
 import com.multitv.remote.protocols.PairingResult
 import com.multitv.remote.protocols.TvDriverRegistry
+import com.multitv.remote.protocols.androidtv.AndroidTvProto
 import com.multitv.remote.protocols.filterAlreadyAddedTvs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -106,6 +107,10 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
     private var macroJob: Job? = null
     private val sleepTimerJobs = mutableMapOf<String, Job>()
     private var lastLoadedDeviceId: String? = null
+    @Volatile
+    private var loadedLiveAppsDeviceId: String? = null
+    @Volatile
+    private var loadedLiveInputsDeviceId: String? = null
 
     init {
         viewModelScope.launch {
@@ -151,9 +156,13 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
 
                 if (active != null && active.id != lastLoadedDeviceId) {
                     lastLoadedDeviceId = active.id
+                    loadedLiveAppsDeviceId = null
+                    loadedLiveInputsDeviceId = null
                     refreshActiveDeviceState(active)
                 } else if (active == null) {
                     lastLoadedDeviceId = null
+                    loadedLiveAppsDeviceId = null
+                    loadedLiveInputsDeviceId = null
                     _uiState.update {
                         it.copy(
                             liveState = TvLiveState(),
@@ -170,6 +179,9 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(activeTab = tab) }
         viewModelScope.launch {
             deviceStore.setEasyModeEnabled(tab == MainTab.EASY)
+        }
+        if (tab == MainTab.APPS || tab == MainTab.EASY) {
+            refreshActiveDeviceState()
         }
     }
 
@@ -239,24 +251,41 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
             }
 
             val appsResult = runCatching { registry.getApps(device) }.getOrNull()
-            val rawApps = appsResult?.getOrNull().orEmpty().ifEmpty { fallbackAppsFor(device.brand) }
-            val orderedApps = applyDeviceAppPreferences(rawApps, device)
+            val liveApps = appsResult?.getOrNull().orEmpty()
+            val hasLiveApps = liveApps.isNotEmpty()
+            if (hasLiveApps) {
+                loadedLiveAppsDeviceId = device.id
+            }
 
             val inputsResult = if (device.brand.supportsInputs) {
                 runCatching { registry.getInputs(device) }.getOrNull()
             } else {
                 null
             }
-            val rawInputs = inputsResult?.getOrNull().orEmpty().ifEmpty {
-                if (device.brand.supportsInputs) fallbackInputs(device.activeInput) else emptyList()
+            val liveInputs = inputsResult?.getOrNull().orEmpty()
+            val hasLiveInputs = liveInputs.isNotEmpty()
+            if (hasLiveInputs) {
+                loadedLiveInputsDeviceId = device.id
             }
 
             _uiState.update { current ->
                 if (current.activeDevice?.id != device.id) return@update current
+                val nextApps = when {
+                    hasLiveApps -> applyDeviceAppPreferences(liveApps, device)
+                    loadedLiveAppsDeviceId == device.id && current.apps.isNotEmpty() ->
+                        applyDeviceAppPreferences(current.apps, device)
+                    else -> applyDeviceAppPreferences(fallbackAppsFor(device.brand), device)
+                }
+                val nextInputs = when {
+                    !device.brand.supportsInputs -> emptyList()
+                    hasLiveInputs -> liveInputs
+                    loadedLiveInputsDeviceId == device.id && current.inputs.isNotEmpty() -> current.inputs
+                    else -> fallbackInputs(device.brand, device.activeInput)
+                }
                 current.copy(
                     liveState = live,
-                    apps = orderedApps,
-                    inputs = rawInputs,
+                    apps = nextApps,
+                    inputs = nextInputs,
                     isLoadingApps = false
                 )
             }
@@ -312,6 +341,8 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
                 if (wakeRes.isSuccess || powerRes.isSuccess) {
                     _uiState.update { it.copy(liveState = it.liveState.copy(poweredOn = true, online = true)) }
                     showToast("Encendiendo ${device.room}...")
+                    delay(1_800L)
+                    refreshActiveDeviceState(device)
                 } else {
                     showToast("No se pudo despertar ${device.room}")
                 }
@@ -439,7 +470,24 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             val res = registry.launchApp(device, app.id)
             if (res.isFailure) {
-                showToast("No se pudo abrir ${app.name}")
+                val errMsg = res.exceptionOrNull()?.message.orEmpty()
+                rcaRecorder.record(
+                    RcaRecorder.commandFailed(
+                        device.brand,
+                        device.room,
+                        "Abrir ${app.name}",
+                        errMsg.ifBlank { "Error al lanzar app (${app.id})" }
+                    )
+                )
+                val toast = when {
+                    errMsg.contains("403") && device.brand == TvBrand.ROKU ->
+                        "Roku ECP restringido (403): activa Permisivo en tu TV"
+                    errMsg.contains("401") || errMsg.contains("revocado", ignoreCase = true) ->
+                        "Sesión expirada en ${device.room}: vuelve a vincular"
+                    else ->
+                        "No se pudo abrir ${app.name}"
+                }
+                showToast(toast)
             }
         }
     }
@@ -449,15 +497,35 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
         showToast("Cambiando a ${input.label}...")
         viewModelScope.launch(Dispatchers.IO) {
             val res = registry.switchInput(device, input.id)
-            deviceStore.updateActiveInput(device.id, input.label)
-            _uiState.update { current ->
-                current.copy(
-                    liveState = current.liveState.copy(activeInput = input.label),
-                    inputs = current.inputs.map { it.copy(isActive = it.id == input.id) }
+            if (res.isSuccess) {
+                deviceStore.updateActiveInput(device.id, input.label)
+                _uiState.update { current ->
+                    current.copy(
+                        liveState = current.liveState.copy(
+                            activeInput = input.label,
+                            activeApp = null,
+                            isHomeScreen = false
+                        ),
+                        inputs = current.inputs.map { it.copy(isActive = it.id == input.id) }
+                    )
+                }
+            } else {
+                val errMsg = res.exceptionOrNull()?.message.orEmpty()
+                rcaRecorder.record(
+                    RcaRecorder.commandFailed(
+                        device.brand,
+                        device.room,
+                        "Cambiar a ${input.label}",
+                        errMsg.ifBlank { "Error al cambiar entrada (${input.id})" }
+                    )
                 )
-            }
-            if (res.isFailure) {
-                showToast("Entrada ${input.label} enviada")
+                showToast(
+                    if (errMsg.contains("403") && device.brand == TvBrand.ROKU) {
+                        "Roku ECP restringido (403): activa Permisivo en tu TV"
+                    } else {
+                        "No se pudo cambiar a ${input.label}"
+                    }
+                )
             }
         }
     }
@@ -1008,37 +1076,52 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun fallbackAppsFor(brand: TvBrand): List<TvApp> {
-        val base = listOf(
+    private fun fallbackAppsFor(brand: TvBrand): List<TvApp> = when (brand) {
+        TvBrand.ROKU -> listOf(
+            TvApp(id = "12", name = "Netflix", bgHex = "#E50914", abbr = "N"),
+            TvApp(id = "837", name = "YouTube", bgHex = "#FF0000", abbr = "▶"),
+            TvApp(id = "13", name = "Prime Video", bgHex = "#00A8E1", abbr = "PV"),
+            TvApp(id = "291097", name = "Disney+", bgHex = "#113CCF", abbr = "D+"),
+            TvApp(id = "22297", name = "Spotify", bgHex = "#1DB954", abbr = "♫"),
+            TvApp(id = "2595", name = "Crunchyroll", bgHex = "#F47521", abbr = "CR")
+        )
+        TvBrand.LG_WEBOS -> listOf(
             TvApp(id = "netflix", name = "Netflix", bgHex = "#E50914", abbr = "N"),
-            TvApp(id = "youtube", name = "YouTube", bgHex = "#FF0000", abbr = "▶"),
-            TvApp(id = "prime", name = "Prime Video", bgHex = "#00A8E1", abbr = "PV"),
-            TvApp(id = "disney", name = "Disney+", bgHex = "#113CCF", abbr = "D+"),
-            TvApp(id = "spotify", name = "Spotify", bgHex = "#1DB954", abbr = "♫"),
+            TvApp(id = "youtube.leanback.v4", name = "YouTube", bgHex = "#FF0000", abbr = "▶"),
+            TvApp(id = "amazon", name = "Prime Video", bgHex = "#00A8E1", abbr = "PV"),
+            TvApp(id = "com.disney.disneyplus-prod", name = "Disney+", bgHex = "#113CCF", abbr = "D+"),
+            TvApp(id = "spotify-beehive", name = "Spotify", bgHex = "#1DB954", abbr = "♫"),
             TvApp(id = "crunchyroll", name = "Crunchyroll", bgHex = "#F47521", abbr = "CR")
         )
-        return when (brand) {
-            TvBrand.ANDROID_TV -> listOf(
-                TvApp(id = "com.netflix.ninja", name = "Netflix", bgHex = "#E50914", abbr = "N"),
-                TvApp(id = "com.google.android.youtube.tv", name = "YouTube", bgHex = "#FF0000", abbr = "▶"),
-                TvApp(id = "com.amazon.amazonvideo.livingroom", name = "Prime Video", bgHex = "#00A8E1", abbr = "PV"),
-                TvApp(id = "com.disney.disneyplus", name = "Disney+", bgHex = "#113CCF", abbr = "D+"),
-                TvApp(id = "com.spotify.tv.android", name = "Spotify", bgHex = "#1DB954", abbr = "♫"),
-                TvApp(id = "com.hbo.hbonow", name = "Max", bgHex = "#002BE7", abbr = "M")
-            )
-            else -> base
-        }
+        TvBrand.FIRE_TV -> listOf(
+            TvApp(id = "com.netflix.ninja", name = "Netflix", bgHex = "#E50914", abbr = "N"),
+            TvApp(id = "com.amazon.firetv.youtube", name = "YouTube", bgHex = "#FF0000", abbr = "▶"),
+            TvApp(id = "com.amazon.amazonvideo.livingroom", name = "Prime Video", bgHex = "#00A8E1", abbr = "PV"),
+            TvApp(id = "com.disney.disneyplus", name = "Disney+", bgHex = "#113CCF", abbr = "D+"),
+            TvApp(id = "com.spotify.tv.android", name = "Spotify", bgHex = "#1DB954", abbr = "♫"),
+            TvApp(id = "com.crunchyroll.crunchyroid", name = "Crunchyroll", bgHex = "#F47521", abbr = "CR")
+        )
+        TvBrand.ANDROID_TV -> AndroidTvProto.curatedAndroidTvApps
     }
 
-    private fun fallbackInputs(activeLabel: String): List<VideoInput> {
+    private fun fallbackInputs(brand: TvBrand, activeLabel: String): List<VideoInput> {
         val active = activeLabel.ifBlank { "HDMI 1" }
-        return listOf(
-            VideoInput("HDMI_1", "HDMI 1", "Puerto HDMI 1", isActive = active.equals("HDMI 1", ignoreCase = true)),
-            VideoInput("HDMI_2", "HDMI 2", "Puerto HDMI 2", isActive = active.equals("HDMI 2", ignoreCase = true)),
-            VideoInput("HDMI_3", "HDMI 3", "Puerto HDMI 3", isActive = active.equals("HDMI 3", ignoreCase = true)),
-            VideoInput("LIVE_TV", "TV en Vivo", "Antena / Cable", isActive = active.equals("TV en Vivo", ignoreCase = true)),
-            VideoInput("AV_1", "AV", "Entrada compuesta", isActive = active.equals("AV", ignoreCase = true))
-        )
+        return when (brand) {
+            TvBrand.ROKU -> listOf(
+                VideoInput("tvinput.hdmi1", "HDMI 1", "HDMI1", isActive = active.startsWith("HDMI 1", ignoreCase = true)),
+                VideoInput("tvinput.hdmi2", "HDMI 2", "HDMI2", isActive = active.startsWith("HDMI 2", ignoreCase = true)),
+                VideoInput("tvinput.hdmi3", "HDMI 3", "HDMI3", isActive = active.startsWith("HDMI 3", ignoreCase = true)),
+                VideoInput("tvinput.cvbs", "AV", "CVBS", isActive = active.equals("AV", ignoreCase = true)),
+                VideoInput("tvinput.dtv", "TV en vivo", "DTV", isActive = active.equals("TV en vivo", ignoreCase = true))
+            )
+            else -> listOf(
+                VideoInput("HDMI_1", "HDMI 1", "Puerto HDMI 1", isActive = active.equals("HDMI 1", ignoreCase = true)),
+                VideoInput("HDMI_2", "HDMI 2", "Puerto HDMI 2", isActive = active.equals("HDMI 2", ignoreCase = true)),
+                VideoInput("HDMI_3", "HDMI 3", "Puerto HDMI 3", isActive = active.equals("HDMI 3", ignoreCase = true)),
+                VideoInput("LIVE_TV", "TV en Vivo", "Antena / Cable", isActive = active.equals("TV en Vivo", ignoreCase = true)),
+                VideoInput("AV_1", "AV", "Entrada compuesta", isActive = active.equals("AV", ignoreCase = true))
+            )
+        }
     }
 
     override fun onCleared() {

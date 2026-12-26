@@ -233,7 +233,7 @@ fun TvPickerSheet(
             Spacer(Modifier.height(14.dp))
 
             LazyColumn(
-                modifier = Modifier.heightIn(max = 360.dp),
+                modifier = Modifier.heightIn(max = 520.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 itemsIndexed(devices, key = { _, d -> d.id }) { _, device ->
@@ -412,7 +412,7 @@ fun VideoInputsSheet(
             )
 
             LazyColumn(
-                modifier = Modifier.heightIn(max = 360.dp),
+                modifier = Modifier.heightIn(max = 520.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 itemsIndexed(inputs, key = { _, item -> item.id }) { _, input ->

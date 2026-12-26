@@ -280,12 +280,13 @@ class WidgetCommandAction : ActionCallback {
                     "guide" -> registry.sendKey(device, RemoteKey.GUIDE)
                     "home" -> registry.sendKey(device, RemoteKey.HOME)
                     "hdmi1" -> {
-                        registry.switchInput(device, "HDMI_1")
+                        val inputId = if (device.brand == TvBrand.ROKU) "tvinput.hdmi1" else "HDMI_1"
+                        registry.switchInput(device, inputId)
                         store.updateActiveInput(device.id, "HDMI 1")
                     }
                     "netflix" -> {
                         val appId = when (device.brand) {
-                            TvBrand.ANDROID_TV -> "com.netflix.ninja"
+                            TvBrand.ANDROID_TV -> "https://www.netflix.com/title"
                             TvBrand.ROKU -> "12"
                             TvBrand.LG_WEBOS -> "netflix"
                             TvBrand.FIRE_TV -> "com.netflix.ninja"
@@ -294,7 +295,7 @@ class WidgetCommandAction : ActionCallback {
                     }
                     "youtube" -> {
                         val appId = when (device.brand) {
-                            TvBrand.ANDROID_TV -> "com.google.android.youtube.tv"
+                            TvBrand.ANDROID_TV -> "https://www.youtube.com"
                             TvBrand.ROKU -> "837"
                             TvBrand.LG_WEBOS -> "youtube.leanback.v4"
                             TvBrand.FIRE_TV -> "com.amazon.firetv.youtube"

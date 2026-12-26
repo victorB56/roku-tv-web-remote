@@ -563,8 +563,9 @@ class AndroidTvRemote2Driver(
     override suspend fun launchApp(device: TvDevice, appId: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
+                val targetLink = AndroidTvProto.resolveLaunchTarget(appId)
                 val session = getOrConnectControl(device)
-                session.sendFrame(AndroidTvProto.buildRemoteAppLinkLaunch(appId))
+                session.sendFrame(AndroidTvProto.buildRemoteAppLinkLaunch(targetLink))
             }
         }
 

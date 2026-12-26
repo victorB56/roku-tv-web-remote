@@ -551,6 +551,29 @@ object AndroidTvProto {
         RemoteKey.DIGIT_9 -> 16
     }
 
+    fun resolveLaunchTarget(rawAppId: String): String {
+        val trimmed = rawAppId.trim()
+        require(trimmed.isNotEmpty()) { "Invalid Android TV app target" }
+        if (trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.contains("://")
+        ) {
+            return trimmed
+        }
+        return when (trimmed.lowercase(Locale.US)) {
+            "youtube", "com.google.android.youtube.tv" -> "https://www.youtube.com"
+            "netflix", "com.netflix.ninja" -> "https://www.netflix.com/title"
+            "prime", "com.amazon.amazonvideo.livingroom" -> "https://www.primevideo.com"
+            "disney", "com.disney.disneyplus" -> "https://www.disneyplus.com"
+            "max", "com.hbo.hbonow", "com.wbd.stream" -> "https://play.max.com"
+            "spotify", "com.spotify.tv.android" -> "https://open.spotify.com"
+            "vix", "com.univision.prendetv" -> "https://vix.com"
+            "pluto", "tv.pluto.android" -> "https://pluto.tv"
+            "crunchyroll", "com.crunchyroll.crunchyroid" -> "https://www.crunchyroll.com"
+            else -> trimmed
+        }
+    }
+
     val curatedAndroidTvApps: List<TvApp> = listOf(
         TvApp(
             id = "https://www.youtube.com",
