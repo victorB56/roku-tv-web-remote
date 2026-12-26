@@ -32,16 +32,12 @@ import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.SettingsRemote
-import coil.Coil
-import coil.ImageLoader
-import com.multitv.remote.protocols.createLanOkHttpClient
-import com.multitv.remote.ui.diagnostics.DiagnosticsScreen
-import com.multitv.remote.ui.macros.MacrosScreen
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,24 +47,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.multitv.remote.data.model.HapticStrength
 import com.multitv.remote.data.model.TvBrand
 import com.multitv.remote.ui.apps.AppsScreen
+import com.multitv.remote.ui.components.AppearanceSheet
 import com.multitv.remote.ui.components.EasyAppsCustomizerSheet
 import com.multitv.remote.ui.components.NumpadSheet
 import com.multitv.remote.ui.components.TvPickerSheet
 import com.multitv.remote.ui.components.VideoInputsSheet
+import com.multitv.remote.ui.diagnostics.DiagnosticsScreen
 import com.multitv.remote.ui.easy.EasyModeScreen
+import com.multitv.remote.ui.macros.MacrosScreen
 import com.multitv.remote.ui.remote.RemoteScreen
 import com.multitv.remote.ui.setup.SetupWizardScreen
 import com.multitv.remote.ui.theme.LocalBrandPalette
 import com.multitv.remote.ui.theme.MultiTvTheme
-import com.multitv.remote.ui.theme.OledBlack
-import com.multitv.remote.ui.theme.TextPrimary
-import com.multitv.remote.ui.theme.TextSecondary
 import com.multitv.remote.ui.voice.VoiceKeyboardScreen
 
 class MainActivity : ComponentActivity() {
@@ -77,19 +75,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Enable self-signed LAN TLS strictly for RFC-1918 private IPs so LG webOS (:3001) and Fire TV (:8080) app icons load cleanly
-        Coil.setImageLoader(
-            ImageLoader.Builder(applicationContext)
-                .okHttpClient {
-                    createLanOkHttpClient(
-                        connectTimeoutMs = 3_000L,
-                        readTimeoutMs = 5_000L,
-                        writeTimeoutMs = 3_000L
-                    )
-                }
-                .crossfade(true)
-                .build()
-        )
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.BLACK),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.BLACK)
@@ -101,22 +86,31 @@ class MainActivity : ComponentActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val state = viewModel.uiState.value
+        val appearance = state.preferences.appearance
         val hasActiveTv = state.activeDevice != null && !state.showSetupWizard
-        if (hasActiveTv) {
+        if (hasActiveTv && appearance.hardwareVolumeKeys) {
             when (keyCode) {
                 KeyEvent.KEYCODE_VOLUME_UP -> {
-                    window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    performHardwareHaptic(appearance.hapticStrength)
                     viewModel.adjustVolumeDelta(delta = 3, fromHardwareButton = true)
                     return true
                 }
                 KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                    window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    performHardwareHaptic(appearance.hapticStrength)
                     viewModel.adjustVolumeDelta(delta = -3, fromHardwareButton = true)
                     return true
                 }
             }
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    private fun performHardwareHaptic(strength: HapticStrength) {
+        when (strength) {
+            HapticStrength.OFF -> Unit
+            HapticStrength.LIGHT -> window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            HapticStrength.STRONG -> window.decorView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        }
     }
 }
 
@@ -125,19 +119,38 @@ private fun MultiTvAppRoot(viewModel: MultiTvViewModel) {
     val state by viewModel.uiState.collectAsState()
     val activeDevice = state.activeDevice
     val activeBrand = activeDevice?.brand ?: TvBrand.ANDROID_TV
+    val appearance = state.preferences.appearance
+    val activity = LocalContext.current as? ComponentActivity
 
     var showTvPicker by remember { mutableStateOf(false) }
     var showInputsSheet by remember { mutableStateOf(false) }
     var showEasyAppsSheet by remember { mutableStateOf(false) }
     var showNumpadSheet by remember { mutableStateOf(false) }
+    var showAppearanceSheet by remember { mutableStateOf(false) }
 
-    MultiTvTheme(brand = activeBrand) {
+    MultiTvTheme(brand = activeBrand, appearance = appearance) {
         val palette = LocalBrandPalette.current
+        val bgArgb = palette.background.toArgb()
+
+        LaunchedEffect(palette.isLight, bgArgb) {
+            activity?.enableEdgeToEdge(
+                statusBarStyle = if (palette.isLight) {
+                    SystemBarStyle.light(bgArgb, bgArgb)
+                } else {
+                    SystemBarStyle.dark(bgArgb)
+                },
+                navigationBarStyle = if (palette.isLight) {
+                    SystemBarStyle.light(bgArgb, bgArgb)
+                } else {
+                    SystemBarStyle.dark(bgArgb)
+                }
+            )
+        }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(OledBlack)
+                .background(palette.background)
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
@@ -165,7 +178,9 @@ private fun MultiTvAppRoot(viewModel: MultiTvViewModel) {
                                 liveState = state.liveState,
                                 dialBuffer = state.dialBuffer,
                                 recorderState = state.recorderState,
+                                appearance = appearance,
                                 onOpenTvPicker = { showTvPicker = true },
+                                onOpenAppearance = { showAppearanceSheet = true },
                                 onOpenVoice = { viewModel.selectTab(MainTab.VOICE) },
                                 onSaveRecording = { name -> viewModel.saveRecordedMacro(name) },
                                 onCancelRecording = { viewModel.cancelMacroRecording() },
@@ -274,13 +289,13 @@ private fun MultiTvAppRoot(viewModel: MultiTvViewModel) {
             ) {
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = Color(0xF5181822),
+                    color = palette.sheetSurface.copy(alpha = 0.96f),
                     border = BorderStroke(1.dp, palette.accent),
                     shadowElevation = 10.dp
                 ) {
                     Text(
                         text = state.toastMessage.orEmpty(),
-                        color = Color.White,
+                        color = palette.textPrimary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.ExtraBold,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
@@ -289,7 +304,7 @@ private fun MultiTvAppRoot(viewModel: MultiTvViewModel) {
             }
         }
 
-        // 4 Material 3 ModalBottomSheets
+        // Material 3 ModalBottomSheets
         if (showTvPicker) {
             TvPickerSheet(
                 devices = state.preferences.devices,
@@ -297,7 +312,17 @@ private fun MultiTvAppRoot(viewModel: MultiTvViewModel) {
                 onSelectDevice = { viewModel.selectDevice(it.id) },
                 onDeleteDevice = { viewModel.removeDevice(it.id) },
                 onAddNewTv = { viewModel.openSetupWizard() },
+                onOpenAppearance = { showAppearanceSheet = true },
                 onDismiss = { showTvPicker = false }
+            )
+        }
+
+        if (showAppearanceSheet) {
+            AppearanceSheet(
+                appearance = appearance,
+                activeBrand = activeBrand,
+                onUpdateAppearance = { transform -> viewModel.updateAppearance(transform) },
+                onDismiss = { showAppearanceSheet = false }
             )
         }
 
@@ -353,9 +378,9 @@ private fun BottomNavigationBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(OledBlack)
+            .background(palette.background)
     ) {
-        HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+        HorizontalDivider(color = palette.textPrimary.copy(alpha = 0.08f))
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -377,12 +402,12 @@ private fun BottomNavigationBar(
                     Icon(
                         imageVector = icon,
                         contentDescription = label,
-                        tint = if (selected) palette.accentBright else TextSecondary,
+                        tint = if (selected) palette.accentBright else palette.textSecondary,
                         modifier = Modifier.size(20.dp)
                     )
                     Text(
                         text = label,
-                        color = if (selected) TextPrimary else TextSecondary,
+                        color = if (selected) palette.textPrimary else palette.textSecondary,
                         fontSize = 11.sp,
                         fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold
                     )

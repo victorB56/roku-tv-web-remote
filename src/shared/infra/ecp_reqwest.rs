@@ -18,6 +18,7 @@ impl ReqwestEcpGateway {
     pub fn new() -> Result<Self, AppError> {
         let client = Client::builder()
             .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(4)
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(4))

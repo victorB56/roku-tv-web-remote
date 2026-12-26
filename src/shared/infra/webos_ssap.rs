@@ -2225,10 +2225,9 @@ impl WebOsGateway for LgWebOsSsapAdapter {
                     // Strictly enforce RFC-1918 private LAN target before downloading
                     PrivateIpv4::new(v4)?;
                 }
-                Some(url::Host::Ipv6(_)) => {
+                _ => {
                     return Err(DiagnosticIncident::rfc1918_security_reject(icon_uri).into());
                 }
-                Some(url::Host::Domain(_)) | None => {}
             }
             icon_uri.to_string()
         };

@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.NightsStay
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
@@ -76,21 +77,84 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.multitv.remote.data.model.AppearanceSettings
+import com.multitv.remote.data.model.ButtonScale
+import com.multitv.remote.data.model.DefaultNavMode
+import com.multitv.remote.data.model.HapticStrength
 import com.multitv.remote.data.model.MacroRecorderState
 import com.multitv.remote.data.model.RemoteKey
 import com.multitv.remote.data.model.TvBrand
 import com.multitv.remote.data.model.TvDevice
 import com.multitv.remote.data.model.TvLiveState
 import com.multitv.remote.ui.components.TvSelectorPill
+import com.multitv.remote.ui.theme.LocalAppAppearance
 import com.multitv.remote.ui.theme.LocalBrandPalette
 import com.multitv.remote.ui.theme.PowerGreen
 import com.multitv.remote.ui.theme.PowerRed
-import com.multitv.remote.ui.theme.SheetSurface
-import com.multitv.remote.ui.theme.TextPrimary
-import com.multitv.remote.ui.theme.TextSecondary
 import kotlin.math.abs
+
+private data class RemoteMetrics(
+    val sectionSpacing: Dp,
+    val dpadSize: Dp,
+    val okSize: Dp,
+    val dpadDirSize: Dp,
+    val dpadDirPadding: Dp,
+    val dpadArrowSize: Dp,
+    val trackpadHeight: Dp,
+    val quickStripVerticalPadding: Dp,
+    val quickStripIconSize: Dp,
+    val mediaHeight: Dp,
+    val channelHeight: Dp,
+    val numpadHeight: Dp
+)
+
+private fun metricsFor(scale: ButtonScale): RemoteMetrics = when (scale) {
+    ButtonScale.COMPACT -> RemoteMetrics(
+        sectionSpacing = 9.dp,
+        dpadSize = 188.dp,
+        okSize = 66.dp,
+        dpadDirSize = 48.dp,
+        dpadDirPadding = 6.dp,
+        dpadArrowSize = 26.dp,
+        trackpadHeight = 188.dp,
+        quickStripVerticalPadding = 7.dp,
+        quickStripIconSize = 16.dp,
+        mediaHeight = 38.dp,
+        channelHeight = 36.dp,
+        numpadHeight = 38.dp
+    )
+    ButtonScale.NORMAL -> RemoteMetrics(
+        sectionSpacing = 12.dp,
+        dpadSize = 216.dp,
+        okSize = 76.dp,
+        dpadDirSize = 54.dp,
+        dpadDirPadding = 8.dp,
+        dpadArrowSize = 30.dp,
+        trackpadHeight = 216.dp,
+        quickStripVerticalPadding = 9.dp,
+        quickStripIconSize = 18.dp,
+        mediaHeight = 44.dp,
+        channelHeight = 42.dp,
+        numpadHeight = 44.dp
+    )
+    ButtonScale.LARGE -> RemoteMetrics(
+        sectionSpacing = 14.dp,
+        dpadSize = 248.dp,
+        okSize = 86.dp,
+        dpadDirSize = 62.dp,
+        dpadDirPadding = 10.dp,
+        dpadArrowSize = 34.dp,
+        trackpadHeight = 244.dp,
+        quickStripVerticalPadding = 12.dp,
+        quickStripIconSize = 21.dp,
+        mediaHeight = 52.dp,
+        channelHeight = 48.dp,
+        numpadHeight = 52.dp
+    )
+}
 
 @Composable
 fun RemoteScreen(
@@ -98,7 +162,9 @@ fun RemoteScreen(
     liveState: TvLiveState,
     dialBuffer: String,
     recorderState: MacroRecorderState = MacroRecorderState(),
+    appearance: AppearanceSettings = LocalAppAppearance.current,
     onOpenTvPicker: () -> Unit,
+    onOpenAppearance: () -> Unit = {},
     onOpenVoice: () -> Unit = {},
     onSaveRecording: (String) -> Unit = {},
     onCancelRecording: () -> Unit = {},
@@ -115,13 +181,26 @@ fun RemoteScreen(
     val palette = LocalBrandPalette.current
     val haptic = LocalHapticFeedback.current
     val brand = device?.brand ?: TvBrand.ANDROID_TV
-    var useTrackpad by remember(device?.id) { mutableStateOf(false) }
+    val metrics = metricsFor(appearance.buttonScale)
+    var useTrackpad by remember(device?.id, appearance.defaultNavMode) {
+        mutableStateOf(appearance.defaultNavMode == DefaultNavMode.TRACKPAD)
+    }
     var numpadOpen by remember(device?.id) { mutableStateOf(false) }
     var showSaveMacroDialog by remember { mutableStateOf(false) }
     var recordedMacroName by remember { mutableStateOf("") }
 
+    fun fireHaptic(strongAction: Boolean = false) {
+        when (appearance.hapticStrength) {
+            HapticStrength.OFF -> Unit
+            HapticStrength.LIGHT -> haptic.performHapticFeedback(
+                if (strongAction) HapticFeedbackType.LongPress else HapticFeedbackType.TextHandleMove
+            )
+            HapticStrength.STRONG -> haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    }
+
     fun tapKey(key: RemoteKey, label: String? = null) {
-        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        fireHaptic()
         onSendKey(key, label)
     }
 
@@ -130,7 +209,7 @@ fun RemoteScreen(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(metrics.sectionSpacing)
     ) {
         // Live Macro Recording Banner
         if (recorderState.isRecording) {
@@ -155,7 +234,7 @@ fun RemoteScreen(
                     )
                     Text(
                         text = "Grabando (${recorderState.recordedSteps.size} pasos)",
-                        color = Color.White,
+                        color = palette.textPrimary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.ExtraBold,
                         modifier = Modifier.weight(1f)
@@ -176,13 +255,13 @@ fun RemoteScreen(
                     Surface(
                         onClick = onCancelRecording,
                         shape = RoundedCornerShape(10.dp),
-                        color = Color.Black.copy(alpha = 0.55f)
+                        color = palette.controlSurface
                     ) {
                         Box(modifier = Modifier.padding(5.dp)) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Cancelar grabación",
-                                tint = TextSecondary,
+                                tint = palette.textSecondary,
                                 modifier = Modifier.size(14.dp)
                             )
                         }
@@ -191,11 +270,11 @@ fun RemoteScreen(
             }
         }
 
-        // Header: Single TV Selector Pill + 1-Tap Voice + Power Vector Button
+        // Header: TV Selector Pill + 1-Tap Appearance + Voice + Power Button
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             TvSelectorPill(
                 device = device,
@@ -206,45 +285,65 @@ fun RemoteScreen(
             )
             Surface(
                 onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onOpenVoice()
+                    fireHaptic()
+                    onOpenAppearance()
                 },
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(15.dp),
                 color = palette.card,
                 border = BorderStroke(1.dp, palette.border),
-                modifier = Modifier.size(44.dp)
+                modifier = Modifier.size(40.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Palette,
+                        contentDescription = "Tema y Personalización",
+                        tint = palette.accentBright,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            }
+            Surface(
+                onClick = {
+                    fireHaptic()
+                    onOpenVoice()
+                },
+                shape = RoundedCornerShape(15.dp),
+                color = palette.card,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier.size(40.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = Icons.Rounded.KeyboardVoice,
                         contentDescription = "Voz y teclado",
                         tint = palette.accentBright,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
             Button(
                 onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    fireHaptic(strongAction = true)
                     onTogglePower()
                 },
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (liveState.poweredOn) PowerRed else PowerGreen,
                     contentColor = Color.White
                 ),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp)
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.PowerSettingsNew,
                     contentDescription = if (liveState.poweredOn) "Apagar TV" else "Encender TV",
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(17.dp)
                 )
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(3.dp))
                 Text(
                     text = if (liveState.poweredOn) "Apagar" else "Encender",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.ExtraBold
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1
                 )
             }
         }
@@ -252,15 +351,15 @@ fun RemoteScreen(
         if (showSaveMacroDialog) {
             AlertDialog(
                 onDismissRequest = { showSaveMacroDialog = false },
-                containerColor = SheetSurface,
+                containerColor = palette.sheetSurface,
                 title = {
-                    Text("Guardar macro grabada", color = TextPrimary, fontWeight = FontWeight.Black)
+                    Text("Guardar macro grabada", color = palette.textPrimary, fontWeight = FontWeight.Black)
                 },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = "Se capturaron ${recorderState.recordedSteps.size} pasos con sus pausas reales.",
-                            color = TextSecondary,
+                            color = palette.textSecondary,
                             fontSize = 12.sp
                         )
                         OutlinedTextField(
@@ -272,9 +371,9 @@ fun RemoteScreen(
                             shape = RoundedCornerShape(12.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = palette.accent,
-                                unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
-                                focusedTextColor = TextPrimary,
-                                unfocusedTextColor = TextPrimary
+                                unfocusedBorderColor = palette.border,
+                                focusedTextColor = palette.textPrimary,
+                                unfocusedTextColor = palette.textPrimary
                             ),
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -287,14 +386,17 @@ fun RemoteScreen(
                             recordedMacroName = ""
                             showSaveMacroDialog = false
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.accent)
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.accent,
+                            contentColor = palette.onAccent
+                        )
                     ) {
-                        Text("Guardar", color = Color.White, fontWeight = FontWeight.ExtraBold)
+                        Text("Guardar", fontWeight = FontWeight.ExtraBold)
                     }
                 },
                 dismissButton = {
                     TextButton(onClick = { showSaveMacroDialog = false }) {
-                        Text("Seguir grabando", color = TextSecondary)
+                        Text("Seguir grabando", color = palette.textSecondary)
                     }
                 }
             )
@@ -309,6 +411,8 @@ fun RemoteScreen(
                 label = "Atrás",
                 icon = Icons.AutoMirrored.Rounded.ArrowBack,
                 highlighted = false,
+                verticalPadding = metrics.quickStripVerticalPadding,
+                iconSize = metrics.quickStripIconSize,
                 onClick = { tapKey(RemoteKey.BACK) },
                 modifier = Modifier.weight(1f)
             )
@@ -316,6 +420,8 @@ fun RemoteScreen(
                 label = "Inicio",
                 icon = Icons.Rounded.Home,
                 highlighted = true,
+                verticalPadding = metrics.quickStripVerticalPadding,
+                iconSize = metrics.quickStripIconSize,
                 onClick = { tapKey(RemoteKey.HOME, "Inicio") },
                 modifier = Modifier.weight(1f)
             )
@@ -330,6 +436,8 @@ fun RemoteScreen(
                 label = thirdLabel,
                 icon = thirdIcon,
                 highlighted = false,
+                verticalPadding = metrics.quickStripVerticalPadding,
+                iconSize = metrics.quickStripIconSize,
                 onClick = { tapKey(thirdKey, thirdLabel) },
                 modifier = Modifier.weight(1f)
             )
@@ -352,6 +460,8 @@ fun RemoteScreen(
                 label = fourthLabel,
                 icon = fourthIcon,
                 highlighted = false,
+                verticalPadding = metrics.quickStripVerticalPadding,
+                iconSize = metrics.quickStripIconSize,
                 onClick = { tapKey(fourthKey, fourthLabel) },
                 modifier = Modifier.weight(1f)
             )
@@ -375,31 +485,42 @@ fun RemoteScreen(
                 ) {
                     Text(
                         text = "Navegación",
-                        color = TextSecondary,
+                        color = palette.textSecondary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = Color.Black,
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f))
+                        color = palette.controlSurface,
+                        border = BorderStroke(1.dp, palette.border.copy(alpha = 0.5f))
                     ) {
                         Row(modifier = Modifier.padding(3.dp)) {
                             ModeChip(
                                 label = "D-Pad",
                                 selected = !useTrackpad,
-                                onClick = { useTrackpad = false }
+                                onClick = {
+                                    fireHaptic()
+                                    useTrackpad = false
+                                }
                             )
                             ModeChip(
                                 label = if (brand.supportsMagicCursor) "Magic" else "Trackpad",
                                 selected = useTrackpad,
-                                onClick = { useTrackpad = true }
+                                onClick = {
+                                    fireHaptic()
+                                    useTrackpad = true
+                                }
                             )
                         }
                     }
                 }
 
                 if (!useTrackpad) {
+                    val dpadGradient = if (palette.isLight) {
+                        listOf(Color(0xFFFFFFFF), Color(0xFFE2E8F0))
+                    } else {
+                        listOf(Color(0xFF1F1B26), Color(0xFF0E0C12))
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -408,63 +529,67 @@ fun RemoteScreen(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(216.dp)
+                                .size(metrics.dpadSize)
                                 .clip(CircleShape)
-                                .background(
-                                    Brush.radialGradient(
-                                        colors = listOf(Color(0xFF1F1B26), Color(0xFF0E0C12))
-                                    )
-                                )
+                                .background(Brush.radialGradient(colors = dpadGradient))
                                 .border(1.5.dp, palette.border, CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
                             DPadDirectionButton(
                                 icon = Icons.Rounded.KeyboardArrowUp,
                                 contentDescription = "Arriba",
+                                buttonSize = metrics.dpadDirSize,
+                                iconSize = metrics.dpadArrowSize,
                                 onClick = { tapKey(RemoteKey.UP) },
                                 modifier = Modifier
                                     .align(Alignment.TopCenter)
-                                    .padding(top = 8.dp)
+                                    .padding(top = metrics.dpadDirPadding)
                             )
                             DPadDirectionButton(
                                 icon = Icons.Rounded.KeyboardArrowDown,
                                 contentDescription = "Abajo",
+                                buttonSize = metrics.dpadDirSize,
+                                iconSize = metrics.dpadArrowSize,
                                 onClick = { tapKey(RemoteKey.DOWN) },
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
-                                    .padding(bottom = 8.dp)
+                                    .padding(bottom = metrics.dpadDirPadding)
                             )
                             DPadDirectionButton(
                                 icon = Icons.Rounded.KeyboardArrowLeft,
                                 contentDescription = "Izquierda",
+                                buttonSize = metrics.dpadDirSize,
+                                iconSize = metrics.dpadArrowSize,
                                 onClick = { tapKey(RemoteKey.LEFT) },
                                 modifier = Modifier
                                     .align(Alignment.CenterStart)
-                                    .padding(start = 8.dp)
+                                    .padding(start = metrics.dpadDirPadding)
                             )
                             DPadDirectionButton(
                                 icon = Icons.Rounded.KeyboardArrowRight,
                                 contentDescription = "Derecha",
+                                buttonSize = metrics.dpadDirSize,
+                                iconSize = metrics.dpadArrowSize,
                                 onClick = { tapKey(RemoteKey.RIGHT) },
                                 modifier = Modifier
                                     .align(Alignment.CenterEnd)
-                                    .padding(end = 8.dp)
+                                    .padding(end = metrics.dpadDirPadding)
                             )
                             Surface(
                                 onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    fireHaptic(strongAction = true)
                                     onSendKey(RemoteKey.SELECT, null)
                                 },
                                 shape = CircleShape,
                                 color = palette.accent,
                                 shadowElevation = 10.dp,
-                                modifier = Modifier.size(76.dp)
+                                modifier = Modifier.size(metrics.okSize)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Text(
                                         text = "OK",
-                                        color = Color.White,
-                                        fontSize = 17.sp,
+                                        color = palette.onAccent,
+                                        fontSize = if (appearance.buttonScale == ButtonScale.LARGE) 19.sp else 17.sp,
                                         fontWeight = FontWeight.Black
                                     )
                                 }
@@ -476,15 +601,15 @@ fun RemoteScreen(
                     var swipeAccY by remember { mutableFloatStateOf(0f) }
                     Surface(
                         shape = RoundedCornerShape(20.dp),
-                        color = Color.Black.copy(alpha = 0.72f),
+                        color = palette.controlSurface,
                         border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.45f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(216.dp)
+                            .height(metrics.trackpadHeight)
                             .pointerInput(brand) {
                                 detectTapGestures(
                                     onTap = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        fireHaptic()
                                         onClickPointer()
                                     }
                                 )
@@ -531,13 +656,13 @@ fun RemoteScreen(
                             Spacer(Modifier.height(8.dp))
                             Text(
                                 text = if (brand.supportsMagicCursor) "Cursor Magic Remote 60 Hz" else "Superficie gestual táctil",
-                                color = TextPrimary,
+                                color = palette.textPrimary,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
                             Text(
                                 text = "Desliza para mover · Toca = OK / Clic",
-                                color = TextSecondary,
+                                color = palette.textSecondary,
                                 fontSize = 11.sp,
                                 modifier = Modifier.padding(top = 2.dp)
                             )
@@ -554,6 +679,7 @@ fun RemoteScreen(
                         icon = Icons.Rounded.FastRewind,
                         contentDescription = "Retroceder",
                         accented = false,
+                        height = metrics.mediaHeight,
                         onClick = { tapKey(RemoteKey.REW) },
                         modifier = Modifier.weight(1f)
                     )
@@ -562,6 +688,7 @@ fun RemoteScreen(
                             icon = Icons.Rounded.PlayArrow,
                             contentDescription = "Reproducir",
                             accented = true,
+                            height = metrics.mediaHeight,
                             onClick = { tapKey(RemoteKey.PLAY, "Reproducir") },
                             modifier = Modifier.weight(1f)
                         )
@@ -569,6 +696,7 @@ fun RemoteScreen(
                             icon = Icons.Rounded.Pause,
                             contentDescription = "Pausar",
                             accented = true,
+                            height = metrics.mediaHeight,
                             onClick = { tapKey(RemoteKey.PAUSE, "Pausa") },
                             modifier = Modifier.weight(1f)
                         )
@@ -577,6 +705,7 @@ fun RemoteScreen(
                             icon = Icons.Rounded.PlayArrow,
                             contentDescription = "Play / Pausa",
                             accented = true,
+                            height = metrics.mediaHeight,
                             onClick = { tapKey(RemoteKey.PLAY_PAUSE, "Play / Pausa") },
                             modifier = Modifier.weight(1f)
                         )
@@ -585,6 +714,7 @@ fun RemoteScreen(
                         icon = Icons.Rounded.FastForward,
                         contentDescription = "Avanzar",
                         accented = false,
+                        height = metrics.mediaHeight,
                         onClick = { tapKey(RemoteKey.FWD) },
                         modifier = Modifier.weight(1f)
                     )
@@ -612,7 +742,7 @@ fun RemoteScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 text = "Canales de TV",
-                                color = TextSecondary,
+                                color = palette.textSecondary,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -634,10 +764,13 @@ fun RemoteScreen(
                         }
 
                         Surface(
-                            onClick = { numpadOpen = !numpadOpen },
+                            onClick = {
+                                fireHaptic()
+                                numpadOpen = !numpadOpen
+                            },
                             shape = RoundedCornerShape(999.dp),
-                            color = if (numpadOpen) palette.accentDim else Color.Black.copy(alpha = 0.6f),
-                            border = BorderStroke(1.dp, if (numpadOpen) palette.accent else Color.White.copy(alpha = 0.14f))
+                            color = if (numpadOpen) palette.accentDim else palette.controlSurface,
+                            border = BorderStroke(1.dp, if (numpadOpen) palette.accent else palette.border.copy(alpha = 0.5f))
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -647,12 +780,12 @@ fun RemoteScreen(
                                 Icon(
                                     imageVector = Icons.Rounded.Dialpad,
                                     contentDescription = null,
-                                    tint = if (numpadOpen) palette.accentBright else TextSecondary,
+                                    tint = if (numpadOpen) palette.accentBright else palette.textSecondary,
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Text(
                                     text = if (numpadOpen) "Ocultar 0–9" else "Teclado 0–9",
-                                    color = if (numpadOpen) Color.White else TextSecondary,
+                                    color = if (numpadOpen) palette.textPrimary else palette.textSecondary,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.ExtraBold
                                 )
@@ -666,16 +799,19 @@ fun RemoteScreen(
                     ) {
                         ChannelPillButton(
                             label = "▼ Canal −",
+                            height = metrics.channelHeight,
                             onClick = { tapKey(RemoteKey.CH_DOWN, "Canal −") },
                             modifier = Modifier.weight(1f)
                         )
                         ChannelPillButton(
                             label = "Guía",
+                            height = metrics.channelHeight,
                             onClick = { tapKey(RemoteKey.GUIDE, "Guía de Canales") },
                             modifier = Modifier.weight(1f)
                         )
                         ChannelPillButton(
                             label = "▲ Canal +",
+                            height = metrics.channelHeight,
                             onClick = { tapKey(RemoteKey.CH_UP, "Canal +") },
                             modifier = Modifier.weight(1f)
                         )
@@ -693,8 +829,9 @@ fun RemoteScreen(
                                         NumpadKey(
                                             label = digit.toString(),
                                             accented = false,
+                                            height = metrics.numpadHeight,
                                             onClick = {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                fireHaptic()
                                                 onDialDigit(digit)
                                             },
                                             modifier = Modifier.weight(1f)
@@ -708,21 +845,21 @@ fun RemoteScreen(
                             ) {
                                 Surface(
                                     onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        fireHaptic()
                                         onDialBackspace()
                                     },
                                     shape = RoundedCornerShape(12.dp),
-                                    color = Color.Black.copy(alpha = 0.6f),
-                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)),
+                                    color = palette.controlSurface,
+                                    border = BorderStroke(1.dp, palette.border.copy(alpha = 0.45f)),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(44.dp)
+                                        .height(metrics.numpadHeight)
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(
                                             imageVector = Icons.AutoMirrored.Rounded.Backspace,
                                             contentDescription = "Borrar",
-                                            tint = TextSecondary,
+                                            tint = palette.textSecondary,
                                             modifier = Modifier.size(18.dp)
                                         )
                                     }
@@ -730,8 +867,9 @@ fun RemoteScreen(
                                 NumpadKey(
                                     label = "0",
                                     accented = false,
+                                    height = metrics.numpadHeight,
                                     onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        fireHaptic()
                                         onDialDigit(0)
                                     },
                                     modifier = Modifier.weight(1f)
@@ -739,8 +877,9 @@ fun RemoteScreen(
                                 NumpadKey(
                                     label = "OK",
                                     accented = true,
+                                    height = metrics.numpadHeight,
                                     onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        fireHaptic(strongAction = true)
                                         onDialSubmit()
                                     },
                                     modifier = Modifier.weight(1f)
@@ -766,8 +905,8 @@ fun RemoteScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Volumen (o botones físicos)",
-                        color = TextSecondary,
+                        text = if (appearance.hardwareVolumeKeys) "Volumen (o botones físicos)" else "Volumen",
+                        color = palette.textSecondary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -786,19 +925,19 @@ fun RemoteScreen(
                 ) {
                     Surface(
                         onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            fireHaptic()
                             onToggleMute()
                         },
                         shape = RoundedCornerShape(14.dp),
-                        color = Color.Black,
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
-                        modifier = Modifier.size(44.dp)
+                        color = palette.controlSurface,
+                        border = BorderStroke(1.dp, palette.border.copy(alpha = 0.55f)),
+                        modifier = Modifier.size(metrics.mediaHeight)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = if (liveState.muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                                 contentDescription = "Silencio",
-                                tint = if (liveState.muted) palette.accentBright else TextPrimary
+                                tint = if (liveState.muted) palette.accentBright else palette.textPrimary
                             )
                         }
                     }
@@ -811,7 +950,7 @@ fun RemoteScreen(
                         colors = SliderDefaults.colors(
                             thumbColor = palette.accentBright,
                             activeTrackColor = palette.accent,
-                            inactiveTrackColor = Color.White.copy(alpha = 0.14f)
+                            inactiveTrackColor = palette.textPrimary.copy(alpha = 0.14f)
                         ),
                         modifier = Modifier.weight(1f)
                     )
@@ -828,6 +967,8 @@ private fun QuickStripButton(
     label: String,
     icon: ImageVector,
     highlighted: Boolean,
+    verticalPadding: Dp,
+    iconSize: Dp,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -840,19 +981,23 @@ private fun QuickStripButton(
         modifier = modifier
     ) {
         Column(
-            modifier = Modifier.padding(vertical = 9.dp, horizontal = 4.dp),
+            modifier = Modifier.padding(vertical = verticalPadding, horizontal = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                tint = if (highlighted) Color.White else palette.accentBright,
-                modifier = Modifier.size(18.dp)
+                tint = if (highlighted) {
+                    if (palette.isLight) palette.accentBright else Color.White
+                } else {
+                    palette.accentBright
+                },
+                modifier = Modifier.size(iconSize)
             )
             Text(
                 text = label,
-                color = TextPrimary,
+                color = palette.textPrimary,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
@@ -879,7 +1024,7 @@ private fun ModeChip(
     ) {
         Text(
             text = label,
-            color = if (selected) Color.White else TextSecondary,
+            color = if (selected) palette.onAccent else palette.textSecondary,
             fontSize = 11.sp,
             fontWeight = FontWeight.ExtraBold
         )
@@ -890,12 +1035,15 @@ private fun ModeChip(
 private fun DPadDirectionButton(
     icon: ImageVector,
     contentDescription: String,
+    buttonSize: Dp,
+    iconSize: Dp,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalBrandPalette.current
     Box(
         modifier = modifier
-            .size(54.dp)
+            .size(buttonSize)
             .clip(CircleShape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
@@ -903,8 +1051,8 @@ private fun DPadDirectionButton(
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = TextPrimary,
-            modifier = Modifier.size(30.dp)
+            tint = palette.textPrimary,
+            modifier = Modifier.size(iconSize)
         )
     }
 }
@@ -914,6 +1062,7 @@ private fun MediaButton(
     icon: ImageVector,
     contentDescription: String,
     accented: Boolean,
+    height: Dp,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -921,15 +1070,19 @@ private fun MediaButton(
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(14.dp),
-        color = if (accented) palette.accentDim else Color.Black.copy(alpha = 0.6f),
-        border = BorderStroke(1.dp, if (accented) palette.accent else Color.White.copy(alpha = 0.1f)),
-        modifier = modifier.height(44.dp)
+        color = if (accented) palette.accentDim else palette.controlSurface,
+        border = BorderStroke(1.dp, if (accented) palette.accent else palette.border.copy(alpha = 0.45f)),
+        modifier = modifier.height(height)
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
-                tint = Color.White,
+                tint = if (accented) {
+                    if (palette.isLight) palette.accentBright else Color.White
+                } else {
+                    palette.textPrimary
+                },
                 modifier = Modifier.size(22.dp)
             )
         }
@@ -939,20 +1092,22 @@ private fun MediaButton(
 @Composable
 private fun ChannelPillButton(
     label: String,
+    height: Dp,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalBrandPalette.current
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(14.dp),
-        color = Color.Black.copy(alpha = 0.65f),
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-        modifier = modifier.height(42.dp)
+        color = palette.controlSurface,
+        border = BorderStroke(1.dp, palette.border.copy(alpha = 0.45f)),
+        modifier = modifier.height(height)
     ) {
         Box(contentAlignment = Alignment.Center) {
             Text(
                 text = label,
-                color = TextPrimary,
+                color = palette.textPrimary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.ExtraBold,
                 maxLines = 1
@@ -965,6 +1120,7 @@ private fun ChannelPillButton(
 private fun NumpadKey(
     label: String,
     accented: Boolean,
+    height: Dp,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -972,14 +1128,14 @@ private fun NumpadKey(
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(12.dp),
-        color = if (accented) palette.accent else Color.Black.copy(alpha = 0.78f),
-        border = BorderStroke(1.dp, if (accented) palette.accentBright else Color.White.copy(alpha = 0.1f)),
-        modifier = modifier.height(44.dp)
+        color = if (accented) palette.accent else palette.controlSurface,
+        border = BorderStroke(1.dp, if (accented) palette.accentBright else palette.border.copy(alpha = 0.45f)),
+        modifier = modifier.height(height)
     ) {
         Box(contentAlignment = Alignment.Center) {
             Text(
                 text = label,
-                color = Color.White,
+                color = if (accented) palette.onAccent else palette.textPrimary,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Black
             )

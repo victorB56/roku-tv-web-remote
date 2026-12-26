@@ -15,6 +15,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -351,13 +352,15 @@ class DiscoveryManager(private val context: Context) {
         // 4. Amazon Fire TV (:8080 or Amazon-filtered DIAL :8009), strictly excluding Android TVs!
         val fireCandidates = linkedSetOf<String>()
         fireCandidates.addAll(scan.fireTvIps)
-        val dialLocationByIp = dialHits.associate { it.ip to it.location }
+        val dialLocationByIp = dialHits
+            .filter { isValidSsdpLocation(it.location, it.ip) }
+            .associate { it.ip to it.location }
         dialHits.forEach { fireCandidates.add(it.ip) }
 
         val fireTvs = fireCandidates.filter { it !in results }.map { ip ->
             async(Dispatchers.IO) {
                 val hasLightning = ip in scan.fireTvIps || isTcpPortOpen(ip, 8080, 300)
-                val dialInfo = dialLocationByIp[ip]?.let { fetchDialDeviceXml(it) }
+                val dialInfo = dialLocationByIp[ip]?.let { fetchDialDeviceXml(it, ip) }
                 val isAmazon = dialInfo?.isAmazonFireTv == true || hasLightning
                 if (!isAmazon) return@async null
                 DiscoveredTv(
@@ -433,10 +436,10 @@ class DiscoveryManager(private val context: Context) {
                 friendlyName.contains("Fire TV", ignoreCase = true)
     }
 
-    private fun fetchDialDeviceXml(locationUrl: String): DialInfo? {
-        if (locationUrl.isBlank()) return null
+    private fun fetchDialDeviceXml(locationUrl: String, expectedSenderIp: String): DialInfo? {
+        if (!isValidSsdpLocation(locationUrl, expectedSenderIp)) return null
         return runCatching {
-            val req = Request.Builder().url(locationUrl).get().build()
+            val req = Request.Builder().url(locationUrl.trim()).get().build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val xml = resp.body?.string().orEmpty()
@@ -486,6 +489,14 @@ class DiscoveryManager(private val context: Context) {
 
 fun normalizeMacAddress(mac: String): String =
     mac.trim().replace(":", "").replace("-", "").uppercase()
+
+internal fun isValidSsdpLocation(locationUrl: String, senderIp: String): Boolean {
+    val parsed = locationUrl.trim().toHttpUrlOrNull() ?: return false
+    val expectedIp = senderIp.trim()
+    return parsed.scheme in listOf("http", "https") &&
+        parsed.host == expectedIp &&
+        isPrivateLanIp(parsed.host)
+}
 
 fun filterAlreadyAddedTvs(
     discovered: List<DiscoveredTv>,

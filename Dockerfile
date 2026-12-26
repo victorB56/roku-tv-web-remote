@@ -25,7 +25,12 @@ WORKDIR /app
 COPY --from=builder /app/target/release/roku-web /usr/local/bin/roku-web
 COPY ./www /app/www
 
-RUN mkdir -p /app/data
+RUN groupadd --system appuser \
+    && useradd --system --gid appuser --home-dir /app --shell /usr/sbin/nologin appuser \
+    && mkdir -p /app/data \
+    && chown -R appuser:appuser /app
+
+USER appuser
 
 EXPOSE 8090
 

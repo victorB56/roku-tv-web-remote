@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.multitv.remote.data.model.AppearanceSettings
 import com.multitv.remote.data.model.DefaultMacros
 import com.multitv.remote.data.model.MacroDefinition
 import com.multitv.remote.data.model.TvDevice
@@ -27,7 +28,8 @@ data class AppPreferences(
     val devices: List<TvDevice> = emptyList(),
     val activeDeviceId: String? = null,
     val easyModeEnabled: Boolean = false,
-    val macros: List<MacroDefinition> = DefaultMacros.seed()
+    val macros: List<MacroDefinition> = DefaultMacros.seed(),
+    val appearance: AppearanceSettings = AppearanceSettings()
 ) {
     val activeDevice: TvDevice?
         get() = devices.firstOrNull { it.id == activeDeviceId } ?: devices.firstOrNull()
@@ -46,6 +48,7 @@ class DeviceStore(private val context: Context) {
         val ACTIVE_DEVICE_ID = stringPreferencesKey("active_device_id")
         val EASY_MODE_ENABLED = booleanPreferencesKey("easy_mode_enabled")
         val MACROS_JSON = stringPreferencesKey("macros_json")
+        val APPEARANCE_JSON = stringPreferencesKey("appearance_json")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.multiTvDataStore.data
@@ -69,7 +72,7 @@ class DeviceStore(private val context: Context) {
             } else {
                 current.add(device)
             }
-            prefs[Keys.DEVICES_JSON] = json.encodeToString(current)
+            prefs[Keys.DEVICES_JSON] = encodeDevices(current)
             if (setAsActive || prefs[Keys.ACTIVE_DEVICE_ID].isNullOrBlank()) {
                 prefs[Keys.ACTIVE_DEVICE_ID] = device.id
             }
@@ -79,7 +82,7 @@ class DeviceStore(private val context: Context) {
     suspend fun removeDevice(deviceId: String) {
         context.multiTvDataStore.edit { prefs ->
             val updated = decodeDevices(prefs[Keys.DEVICES_JSON]).filterNot { it.id == deviceId }
-            prefs[Keys.DEVICES_JSON] = json.encodeToString(updated)
+            prefs[Keys.DEVICES_JSON] = encodeDevices(updated)
             if (prefs[Keys.ACTIVE_DEVICE_ID] == deviceId) {
                 val nextId = updated.firstOrNull()?.id
                 if (nextId != null) {
@@ -115,6 +118,14 @@ class DeviceStore(private val context: Context) {
     suspend fun setEasyModeEnabled(enabled: Boolean) {
         context.multiTvDataStore.edit { prefs ->
             prefs[Keys.EASY_MODE_ENABLED] = enabled
+        }
+    }
+
+    suspend fun updateAppearance(transform: (AppearanceSettings) -> AppearanceSettings) {
+        context.multiTvDataStore.edit { prefs ->
+            val current = decodeAppearance(prefs[Keys.APPEARANCE_JSON])
+            val updated = transform(current)
+            prefs[Keys.APPEARANCE_JSON] = json.encodeToString(updated)
         }
     }
 
@@ -219,7 +230,7 @@ class DeviceStore(private val context: Context) {
             val updated = current.map { device ->
                 if (device.id == deviceId) transform(device) else device
             }
-            prefs[Keys.DEVICES_JSON] = json.encodeToString(updated)
+            prefs[Keys.DEVICES_JSON] = encodeDevices(updated)
         }
     }
 
@@ -232,8 +243,15 @@ class DeviceStore(private val context: Context) {
             devices = devices,
             activeDeviceId = activeId,
             easyModeEnabled = prefs[Keys.EASY_MODE_ENABLED] ?: false,
-            macros = decodeMacros(prefs[Keys.MACROS_JSON])
+            macros = decodeMacros(prefs[Keys.MACROS_JSON]),
+            appearance = decodeAppearance(prefs[Keys.APPEARANCE_JSON])
         )
+    }
+
+    private fun decodeAppearance(raw: String?): AppearanceSettings {
+        if (raw.isNullOrBlank()) return AppearanceSettings()
+        return runCatching { json.decodeFromString<AppearanceSettings>(raw) }
+            .getOrDefault(AppearanceSettings())
     }
 
     private fun decodeMacros(raw: String?): List<MacroDefinition> {
@@ -242,9 +260,41 @@ class DeviceStore(private val context: Context) {
             .getOrDefault(DefaultMacros.seed())
     }
 
+    private fun encodeDevices(devices: List<TvDevice>): String {
+        val encrypted = devices.map { device ->
+            device.copy(
+                clientKey = if (device.clientKey.isNotBlank()) {
+                    SecretVault.encryptSecret(device.clientKey)
+                } else {
+                    device.clientKey
+                },
+                clientToken = if (device.clientToken.isNotBlank()) {
+                    SecretVault.encryptSecret(device.clientToken)
+                } else {
+                    device.clientToken
+                }
+            )
+        }
+        return json.encodeToString(encrypted)
+    }
+
     private fun decodeDevices(raw: String?): List<TvDevice> {
         if (raw.isNullOrBlank()) return emptyList()
-        return runCatching { json.decodeFromString<List<TvDevice>>(raw) }
-            .getOrDefault(emptyList())
+        return runCatching {
+            json.decodeFromString<List<TvDevice>>(raw).map { device ->
+                device.copy(
+                    clientKey = if (device.clientKey.isNotBlank()) {
+                        SecretVault.decryptSecret(device.clientKey)
+                    } else {
+                        device.clientKey
+                    },
+                    clientToken = if (device.clientToken.isNotBlank()) {
+                        SecretVault.decryptSecret(device.clientToken)
+                    } else {
+                        device.clientToken
+                    }
+                )
+            }
+        }.getOrDefault(emptyList())
     }
 }

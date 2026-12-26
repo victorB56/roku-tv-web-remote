@@ -1,7 +1,11 @@
 package com.multitv.remote.protocols
 
 import com.multitv.remote.data.RcaRecorder
+import com.multitv.remote.data.SecretVault
 import com.multitv.remote.data.model.DefaultMacros
+import com.multitv.remote.data.model.DiagnosticIncident
+import com.multitv.remote.data.model.DiagnosticLayer
+import com.multitv.remote.data.model.DiagnosticSeverity
 import com.multitv.remote.data.model.DiscoveredTv
 import com.multitv.remote.data.model.HomeScreenGuard
 import com.multitv.remote.data.model.RemoteKey
@@ -14,14 +18,18 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Request
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
@@ -323,5 +331,146 @@ class ProtocolTests {
         assertEquals(discovered, filterAlreadyAddedTvs(discovered, emptyList()))
         // Empty discovered list returns empty
         assertTrue(filterAlreadyAddedTvs(emptyList(), saved).isEmpty())
+    }
+
+    @Test
+    fun rcaRecorder_redactsIpsMacsClientKeysTokensAndBase64() {
+        val recorder = RcaRecorder(maxEntries = 10)
+        recorder.record(
+            DiagnosticIncident(
+                id = "inc-1",
+                code = "LAN_COMMAND_FAILED",
+                layer = DiagnosticLayer.FIRE_TV,
+                severity = DiagnosticSeverity.ERROR,
+                rootCause = "Fallo en 192.168.10.42 (MAC AA:BB:CC:DD:EE:FF y 11-22-33-44-55-66)",
+                evidence = "client-key=abcdef0123456789abcdef0123456789 X-Client-Token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9 rawHex=0123456789abcdef0123456789abcdef rawB64=dGhpcyBpcyBhIHNlY3JldCB0b2tlbiB2YWx1ZQ==",
+                remediation = "Re-vincula en 10.0.0.5"
+            )
+        )
+        recorder.record(RcaRecorder.commandFailed(TvBrand.ROKU, "Sala", "Info", "HTTP 403 Forbidden"))
+
+        val report = recorder.formatSanitizedReport()
+        // Sensitive data must be redacted
+        assertFalse(report.contains("192.168.10.42"))
+        assertFalse(report.contains("10.0.0.5"))
+        assertFalse(report.contains("AA:BB:CC:DD:EE:FF"))
+        assertFalse(report.contains("11-22-33-44-55-66"))
+        assertFalse(report.contains("abcdef0123456789abcdef0123456789"))
+        assertFalse(report.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"))
+        assertFalse(report.contains("0123456789abcdef0123456789abcdef"))
+        assertFalse(report.contains("dGhpcyBpcyBhIHNlY3JldCB0b2tlbiB2YWx1ZQ=="))
+        assertTrue(report.contains("[REDACTED]"))
+        // Legitimate diagnostic codes must remain intact
+        assertTrue(report.contains("ROKU_ECP_LIMITED"))
+        assertTrue(report.contains("LAN_COMMAND_FAILED"))
+    }
+
+    @Test
+    fun lanTls_disablesRedirectsEnforcesDnsAndValidatesAmazonCdnAndUrls() {
+        val lanClient = createLanOkHttpClient()
+        assertFalse(lanClient.followRedirects)
+        assertFalse(lanClient.followSslRedirects)
+
+        // LAN DNS allows literal RFC-1918 IP and blocks hostnames / public IPs
+        val resolved = lanClient.dns.lookup("192.168.1.50")
+        assertEquals(1, resolved.size)
+        assertEquals("192.168.1.50", resolved.first().hostAddress)
+        try {
+            lanClient.dns.lookup("example.com")
+            fail("Expected UnknownHostException for non-private hostname")
+        } catch (_: UnknownHostException) {
+            // Expected
+        }
+        try {
+            lanClient.newCall(Request.Builder().url("https://example.com/").build()).execute()
+            fail("Expected IOException for non-LAN request")
+        } catch (_: IOException) {
+            // Expected
+        }
+
+        // Amazon CDN allowlist (HTTPS-only, exact domain or subdomain)
+        assertTrue(isAllowedAmazonCdnHost("media-amazon.com"))
+        assertTrue(isAllowedAmazonCdnHost("m.media-amazon.com"))
+        assertTrue(isAllowedAmazonCdnHost("images-na.ssl-images-amazon.com"))
+        assertTrue(isAllowedAmazonCdnHost("ecx.images-amazon.com"))
+        assertFalse(isAllowedAmazonCdnHost("evilmedia-amazon.com"))
+        assertFalse(isAllowedAmazonCdnHost("media-amazon.com.evil.com"))
+        assertFalse(isAllowedAmazonCdnHost("127.0.0.1"))
+
+        assertTrue(isAllowedAmazonCdnUrl("https://m.media-amazon.com/images/I/icon.png"))
+        assertFalse(isAllowedAmazonCdnUrl("http://m.media-amazon.com/images/I/icon.png"))
+
+        // Device icon URL guard
+        assertTrue(isAllowedDeviceIconUrl("https://192.168.1.20:3001/icon.png", "192.168.1.20", allowAmazonCdn = false))
+        assertFalse(isAllowedDeviceIconUrl("https://192.168.1.99:3001/icon.png", "192.168.1.20", allowAmazonCdn = false))
+        assertFalse(isAllowedDeviceIconUrl("https://m.media-amazon.com/icon.png", "192.168.1.20", allowAmazonCdn = false))
+        assertTrue(isAllowedDeviceIconUrl("https://m.media-amazon.com/icon.png", "192.168.1.20", allowAmazonCdn = true))
+        assertFalse(isAllowedDeviceIconUrl("http://m.media-amazon.com/icon.png", "192.168.1.20", allowAmazonCdn = true))
+
+        // Coil dual-router rejects SSRF targets immediately
+        val coilFactory = LanTls.createCoilRoutingOkHttpClient()
+        val blockedUrls = listOf(
+            "https://evil.com/icon.png",
+            "http://m.media-amazon.com/icon.png",
+            "http://127.0.0.1:8060/query/icon/12",
+            "http://169.254.169.254/latest/meta-data/"
+        )
+        for (url in blockedUrls) {
+            try {
+                coilFactory.newCall(Request.Builder().url(url).build()).execute()
+                fail("Expected Coil router to block $url")
+            } catch (_: IOException) {
+                // Expected
+            }
+        }
+
+        // Safe path segments & SSDP / WebOS socketPath guards
+        assertTrue(isSafePathSegment("12"))
+        assertTrue(isSafePathSegment("tvinput.hdmi1"))
+        assertTrue(isSafePathSegment("com.netflix.ninja"))
+        assertFalse(isSafePathSegment("../etc/passwd"))
+        assertFalse(isSafePathSegment("com..evil"))
+        assertFalse(isSafePathSegment("app/12"))
+        assertFalse(isSafePathSegment(""))
+
+        assertTrue(isValidSsdpLocation("http://192.168.1.50:8009/ssdp/device-desc.xml", "192.168.1.50"))
+        assertFalse(isValidSsdpLocation("http://192.168.1.99:8009/ssdp/device-desc.xml", "192.168.1.50"))
+        assertFalse(isValidSsdpLocation("https://8.8.8.8/desc.xml", "8.8.8.8"))
+
+        WebOsSsapDriver.validatePointerSocketPath("wss://192.168.1.20:3001/resources/abc/netinput.pointer.sock", "192.168.1.20", requireWss = true)
+        try {
+            WebOsSsapDriver.validatePointerSocketPath("ws://192.168.1.20:3000/netinput.pointer.sock", "192.168.1.20", requireWss = true)
+            fail("Expected IOException on WSS->WS downgrade")
+        } catch (_: IOException) {
+            // Expected
+        }
+        try {
+            WebOsSsapDriver.validatePointerSocketPath("wss://192.168.1.99:3001/netinput.pointer.sock", "192.168.1.20", requireWss = true)
+            fail("Expected IOException on mismatched host")
+        } catch (_: IOException) {
+            // Expected
+        }
+    }
+
+    @Test
+    fun secretVault_plaintextFallbackAndMigrationAreSafeOnJvm() {
+        assertEquals("", SecretVault.encryptSecret(""))
+        assertEquals("", SecretVault.encryptSecret("   "))
+        assertEquals("", SecretVault.decryptSecret(""))
+
+        // Already-encrypted blob passes through encryptSecret untouched
+        val alreadyEncrypted = "enc:v1:AAAA:BBBB"
+        assertEquals(alreadyEncrypted, SecretVault.encryptSecret(alreadyEncrypted))
+
+        // Legacy plaintext passes through decryptSecret transparently
+        assertEquals("legacy-client-key", SecretVault.decryptSecret("legacy-client-key"))
+
+        // On JVM unit tests without AndroidKeyStore, encryptSecret falls back cleanly without throwing
+        val fallback = SecretVault.encryptSecret("my-tv-token-123")
+        assertTrue(fallback == "my-tv-token-123" || fallback.startsWith(SecretVault.PREFIX))
+
+        // Malformed or undecryptable enc:v1 blobs fail closed to empty string without throwing
+        assertEquals("", SecretVault.decryptSecret("enc:v1:not-valid-base64"))
+        assertEquals("", SecretVault.decryptSecret("enc:v1:AAAA:BBBB"))
     }
 }

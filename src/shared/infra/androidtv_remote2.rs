@@ -224,7 +224,9 @@ impl AndroidTvRemote2Client {
         use rustls::{DigitallySignedStruct, SignatureScheme};
 
         #[derive(Debug)]
-        struct AcceptAnyLanCert;
+        struct AcceptAnyLanCert {
+            provider: Arc<rustls::crypto::CryptoProvider>,
+        }
 
         impl ServerCertVerifier for AcceptAnyLanCert {
             fn verify_server_cert(
@@ -240,32 +242,36 @@ impl AndroidTvRemote2Client {
 
             fn verify_tls12_signature(
                 &self,
-                _message: &[u8],
-                _cert: &CertificateDer<'_>,
-                _dss: &DigitallySignedStruct,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
             ) -> Result<HandshakeSignatureValid, rustls::Error> {
-                Ok(HandshakeSignatureValid::assertion())
+                rustls::crypto::verify_tls12_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
             }
 
             fn verify_tls13_signature(
                 &self,
-                _message: &[u8],
-                _cert: &CertificateDer<'_>,
-                _dss: &DigitallySignedStruct,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
             ) -> Result<HandshakeSignatureValid, rustls::Error> {
-                Ok(HandshakeSignatureValid::assertion())
+                rustls::crypto::verify_tls13_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
             }
 
             fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-                vec![
-                    SignatureScheme::RSA_PKCS1_SHA256,
-                    SignatureScheme::RSA_PKCS1_SHA384,
-                    SignatureScheme::RSA_PKCS1_SHA512,
-                    SignatureScheme::RSA_PSS_SHA256,
-                    SignatureScheme::ECDSA_NISTP256_SHA256,
-                    SignatureScheme::ECDSA_NISTP384_SHA384,
-                    SignatureScheme::ED25519,
-                ]
+                self.provider
+                    .signature_verification_algorithms
+                    .supported_schemes()
             }
         }
 
@@ -276,13 +282,13 @@ impl AndroidTvRemote2Client {
         let cert_chain = vec![CertificateDer::from(id.cert_der.clone())];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(id.key_pkcs8_der.clone()));
 
-        let config = rustls::ClientConfig::builder_with_provider(provider)
+        let config = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| {
                 DiagnosticIncident::androidtv_connection_failed(&target, format!("rustls: {e}"))
             })?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyLanCert))
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyLanCert { provider }))
             .with_client_auth_cert(cert_chain, key)
             .map_err(|e| {
                 DiagnosticIncident::androidtv_connection_failed(

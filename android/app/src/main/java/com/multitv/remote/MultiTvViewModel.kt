@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.multitv.remote.data.AppPreferences
 import com.multitv.remote.data.DeviceStore
 import com.multitv.remote.data.RcaRecorder
+import com.multitv.remote.data.model.AppearanceSettings
 import com.multitv.remote.data.model.DiagnosticIncident
 import com.multitv.remote.data.model.DiscoveredTv
 import com.multitv.remote.data.model.HomeScreenGuard
@@ -169,6 +170,12 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(activeTab = tab) }
         viewModelScope.launch {
             deviceStore.setEasyModeEnabled(tab == MainTab.EASY)
+        }
+    }
+
+    fun updateAppearance(transform: (AppearanceSettings) -> AppearanceSettings) {
+        viewModelScope.launch {
+            deviceStore.updateAppearance(transform)
         }
     }
 
@@ -685,18 +692,42 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
             abortMacro()
             return
         }
-        if (HomeScreenGuard.shouldBlock(device, _uiState.value.liveState, macro)) {
-            rcaRecorder.record(RcaRecorder.macroGuardRokuHome(macro.name, device.room))
-            showToast("🛡 Bloqueada en Roku Home: abre una app primero")
-            return
-        }
         macroJob?.cancel()
         macroJob = viewModelScope.launch(Dispatchers.IO) {
             val total = macro.steps.size
             _uiState.update {
-                it.copy(runningMacroId = macro.id, runningMacroProgress = "Paso 1/$total")
+                it.copy(
+                    runningMacroId = macro.id,
+                    runningMacroProgress = if (device.brand == TvBrand.ROKU && macro.usesInfoKey()) {
+                        "Verificando app activa..."
+                    } else {
+                        "Paso 1/$total"
+                    }
+                )
             }
             try {
+                if (device.brand == TvBrand.ROKU && macro.usesInfoKey()) {
+                    val liveResult = runCatching { registry.getLiveState(device) }.getOrNull()
+                    val freshLive = liveResult?.getOrNull()
+                    if (freshLive == null || !freshLive.online) {
+                        rcaRecorder.record(RcaRecorder.macroGuardRokuHome(macro.name, device.room))
+                        showToast("🛡 Bloqueada: no se pudo verificar si Roku está en Home")
+                        return@launch
+                    }
+                    _uiState.update { current ->
+                        if (current.activeDevice?.id == device.id) {
+                            current.copy(liveState = freshLive)
+                        } else {
+                            current
+                        }
+                    }
+                    if (HomeScreenGuard.shouldBlock(device, freshLive, macro)) {
+                        rcaRecorder.record(RcaRecorder.macroGuardRokuHome(macro.name, device.room))
+                        showToast("🛡 Bloqueada en Roku Home: abre una app primero")
+                        return@launch
+                    }
+                }
+
                 macro.steps.forEachIndexed { idx, step ->
                     _uiState.update {
                         it.copy(runningMacroProgress = "Paso ${idx + 1}/$total · ${step.key.name}")
@@ -899,10 +930,15 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
             val rtt = (System.currentTimeMillis() - started).coerceAtLeast(1L)
             val match = found.firstOrNull {
                 it.brand == device.brand &&
-                    (it.ip == device.ip ||
-                        (device.mac.isNotBlank() && it.mac.equals(device.mac, ignoreCase = true)) ||
-                        it.name.equals(device.name, ignoreCase = true))
-            } ?: found.firstOrNull { it.brand == device.brand }
+                    device.mac.isNotBlank() &&
+                    it.mac.equals(device.mac, ignoreCase = true)
+            } ?: found.firstOrNull {
+                it.brand == device.brand && it.ip == device.ip
+            } ?: found.firstOrNull {
+                it.brand == device.brand &&
+                    device.name.isNotBlank() &&
+                    it.name.equals(device.name, ignoreCase = true)
+            }
 
             if (match != null) {
                 if (match.ip != device.ip || (device.mac.isBlank() && match.mac.isNotBlank())) {

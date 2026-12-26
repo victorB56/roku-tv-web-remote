@@ -739,9 +739,22 @@ async fn get_icon(
     Ok(icon_response(asset.bytes, &asset.content_type))
 }
 
-fn icon_response(bytes: Vec<u8>, content_type: &str) -> Response {
-    let ct = HeaderValue::from_str(content_type)
-        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+fn detect_safe_icon_content_type(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn icon_response(bytes: Vec<u8>, _content_type: &str) -> Response {
+    let ct = HeaderValue::from_static(detect_safe_icon_content_type(&bytes));
     (
         StatusCode::OK,
         [
@@ -749,6 +762,14 @@ fn icon_response(bytes: Vec<u8>, content_type: &str) -> Response {
             (
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("public, max-age=86400"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'none'; sandbox"),
             ),
         ],
         bytes,

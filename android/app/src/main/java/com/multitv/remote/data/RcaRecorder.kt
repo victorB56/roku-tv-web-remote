@@ -39,7 +39,7 @@ class RcaRecorder(private val maxEntries: Int = 50) {
         val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
         val items = _incidents.value
         if (items.isEmpty()) return "MultiTV Remote RCA — Sin incidentes registrados."
-        return buildString {
+        val raw = buildString {
             appendLine("MultiTV Remote — Bitácora RCA (${items.size} eventos)")
             items.forEach { inc ->
                 val ts = fmt.format(Date(inc.timestampMs))
@@ -48,9 +48,44 @@ class RcaRecorder(private val maxEntries: Int = 50) {
                 appendLine("  Solución: ${inc.remediation}")
             }
         }.trimEnd()
+        return sanitizeForReport(raw)
     }
 
     companion object {
+        private const val REDACTED = "[REDACTED]"
+        private val SECRET_JSON_REGEX = Regex(
+            """(?i)"(client[-_]?key|x-client-token|client[-_]?token|x-api-key)"\s*:\s*"[^"]+""""
+        )
+        private val SECRET_KV_REGEX = Regex(
+            """(?i)\b(client[-_]?key|x-client-token|client[-_]?token|x-api-key)\b\s*[:=]\s*["']?[^\s"',;}\]]+["']?"""
+        )
+        private val VAULT_BLOB_REGEX = Regex(
+            """enc:v1:[A-Za-z0-9+/=_-]+:[A-Za-z0-9+/=_-]+"""
+        )
+        private val MAC_REGEX = Regex(
+            """\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b"""
+        )
+        private val IPV4_REGEX = Regex(
+            """\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"""
+        )
+        private val LONG_HEX_REGEX = Regex(
+            """\b[0-9A-Fa-f]{24,}\b"""
+        )
+        private val LONG_TOKEN_REGEX = Regex(
+            """(?<![A-Za-z0-9_])(?:[A-Za-z0-9+/]{20,}={1,2}|(?=[A-Za-z0-9+/=-]{24,})(?:(?=.*[a-z])(?=.*[A-Z])|(?=.*\d)(?=.*[A-Za-z]))[A-Za-z0-9+/=-]{24,})(?![A-Za-z0-9_])"""
+        )
+
+        fun sanitizeForReport(input: String): String {
+            var out = input
+            out = SECRET_JSON_REGEX.replace(out) { m -> "\"${m.groupValues[1]}\":\"$REDACTED\"" }
+            out = SECRET_KV_REGEX.replace(out) { m -> "${m.groupValues[1]}=$REDACTED" }
+            out = VAULT_BLOB_REGEX.replace(out, REDACTED)
+            out = MAC_REGEX.replace(out, REDACTED)
+            out = IPV4_REGEX.replace(out, REDACTED)
+            out = LONG_HEX_REGEX.replace(out, REDACTED)
+            out = LONG_TOKEN_REGEX.replace(out, REDACTED)
+            return out
+        }
         fun layerFor(brand: TvBrand): DiagnosticLayer = when (brand) {
             TvBrand.ROKU -> DiagnosticLayer.ROKU_ECP
             TvBrand.LG_WEBOS -> DiagnosticLayer.LG_WEBOS

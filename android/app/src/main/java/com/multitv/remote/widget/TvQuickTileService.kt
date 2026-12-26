@@ -41,6 +41,14 @@ class TvQuickTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        if (isLocked) {
+            unlockAndRun { toggleActiveTvPower() }
+        } else {
+            toggleActiveTvPower()
+        }
+    }
+
+    private fun toggleActiveTvPower() {
         serviceScope.launch {
             val device = DeviceStore(applicationContext).getPreferences().activeDevice ?: return@launch
             val tile = qsTile

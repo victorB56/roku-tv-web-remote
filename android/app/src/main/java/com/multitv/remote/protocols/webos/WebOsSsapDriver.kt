@@ -11,6 +11,8 @@ import com.multitv.remote.protocols.PairingResult
 import com.multitv.remote.protocols.TvDriver
 import com.multitv.remote.protocols.WolSender
 import com.multitv.remote.protocols.createLanOkHttpClient
+import com.multitv.remote.protocols.isAllowedDeviceIconUrl
+import com.multitv.remote.protocols.isPrivateLanIp
 import com.multitv.remote.protocols.requirePrivateLanIp
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +42,7 @@ import java.io.IOException
 import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -301,6 +304,7 @@ class WebOsSsapDriver(
     override suspend fun getApps(device: TvDevice): Result<List<TvApp>> =
         withContext(Dispatchers.IO) {
             runCatching {
+                val deviceIp = requirePrivateLanIp(device.ip)
                 val session = getOrConnectSession(device)
                 val payload = session.request("ssap://com.webos.applicationManager/listLaunchPoints")
                 val points = payload["launchPoints"]?.jsonArray ?: JsonArray(emptyList())
@@ -312,10 +316,13 @@ class WebOsSsapDriver(
                     val rawLarge = obj["largeIcon"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                     val rawIcon = obj["icon"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                     val pickedIcon = rawLarge.ifBlank { rawIcon }
-                    val resolvedIconUrl = when {
+                    val candidateIconUrl = when {
                         pickedIcon.startsWith("https://") || pickedIcon.startsWith("http://") -> pickedIcon
-                        pickedIcon.startsWith("/") -> "https://${device.ip}:3001$pickedIcon"
+                        pickedIcon.startsWith("/") -> "https://$deviceIp:3001$pickedIcon"
                         else -> null
+                    }
+                    val resolvedIconUrl = candidateIconUrl?.takeIf {
+                        isAllowedDeviceIconUrl(it, deviceIp, allowAmazonCdn = false)
                     }
                     TvApp(
                         id = id,
@@ -455,7 +462,7 @@ class WebOsSsapDriver(
             }
             val ip = requirePrivateLanIp(device.ip)
             val wsUrl = resolveWebSocketUrl(ip)
-            val session = LgSession(device.id, wsUrl, device.clientKey)
+            val session = LgSession(device.id, ip, wsUrl, device.clientKey)
             session.connectAndRegister()
             sessions[device.id] = session
             session
@@ -535,9 +542,11 @@ class WebOsSsapDriver(
 
     private inner class LgSession(
         private val deviceId: String,
+        private val deviceIp: String,
         private val wsUrl: String,
         private val clientKey: String
     ) {
+        private val isSslSession: Boolean = wsUrl.startsWith("wss://", ignoreCase = true)
         @Volatile
         var isConnected: Boolean = false
             private set
@@ -658,8 +667,9 @@ class WebOsSsapDriver(
             return pointerMutex.withLock {
                 pointerWs?.let { return@withLock it }
                 val resp = request("ssap://com.webos.service.networkinput/getPointerInputSocket")
-                val socketPath = resp["socketPath"]?.jsonPrimitive?.contentOrNull
+                val socketPath = resp["socketPath"]?.jsonPrimitive?.contentOrNull?.trim()
                     ?: throw IOException("LG TV no devolvió socketPath para Magic Remote")
+                validatePointerSocketPath(socketPath, deviceIp, isSslSession)
 
                 val opened = CompletableDeferred<WebSocket>()
                 val ws = wsClient.newWebSocket(
@@ -753,6 +763,29 @@ class WebOsSsapDriver(
     }
 
     companion object {
+        internal fun validatePointerSocketPath(
+            socketPath: String,
+            expectedIp: String,
+            requireWss: Boolean
+        ) {
+            val uri = try {
+                URI(socketPath.trim())
+            } catch (e: Exception) {
+                throw IOException("LG TV devolvió socketPath malformado para Magic Remote", e)
+            }
+            val scheme = uri.scheme?.lowercase().orEmpty()
+            if (scheme != "wss" && scheme != "ws") {
+                throw IOException("Esquema inválido en socketPath de LG TV: $scheme")
+            }
+            if (requireWss && scheme != "wss") {
+                throw IOException("LG TV intentó degradar pointer socket a WS sin TLS")
+            }
+            val host = uri.host.orEmpty()
+            if (host != expectedIp.trim() || !isPrivateLanIp(host) || uri.userInfo != null) {
+                throw IOException("LG TV devolvió socketPath hacia un host no autorizado")
+            }
+        }
+
         private val REQUIRED_PERMISSIONS = listOf(
             "LAUNCH",
             "LAUNCH_WEBAPP",

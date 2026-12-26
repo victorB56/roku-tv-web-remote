@@ -11,8 +11,23 @@
 		resolvers 1.1.1.1 8.8.8.8
 	}
 
-	reverse_proxy 127.0.0.1:{$PORT:8090} {
-		# Disable response buffering so SSE (/api/events) streams with zero latency
-		flush_interval -1
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	@lan remote_ip private_ranges
+	handle @lan {
+		reverse_proxy 127.0.0.1:{$PORT:8090} {
+			# Disable response buffering so SSE (/api/events) streams with zero latency
+			flush_interval -1
+		}
+	}
+
+	handle {
+		respond "Forbidden — LAN access only" 403
 	}
 }

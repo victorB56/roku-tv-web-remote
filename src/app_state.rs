@@ -231,7 +231,7 @@ impl DeviceRuntimeState {
             power_mode: format_power_mode_str(&self.power_mode),
             active: is_active,
             capabilities: self.capabilities(),
-            firetv_config: self.firetv_config.clone(),
+            firetv_config: self.firetv_config.as_ref().map(FireTvConfig::redacted_for_summary),
             webos_config: self.webos_config.as_ref().map(LgWebOsConfig::redacted_for_summary),
             androidtv_config: self.androidtv_config.clone(),
             last_rtt_ms: self.last_rtt_ms,

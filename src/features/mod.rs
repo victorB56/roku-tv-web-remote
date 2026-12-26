@@ -9,15 +9,71 @@ pub mod telemetry_sse;
 
 use std::sync::Arc;
 
-use axum::extract::Request;
-use axum::http::header::CACHE_CONTROL;
-use axum::http::HeaderValue;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::header::{
+    CACHE_CONTROL, HOST, ORIGIN, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::Router;
 use tower_http::services::ServeDir;
 
 use crate::app_state::AppState;
+
+/// Blocks cross-origin CSRF/CSWSH requests when a browser sends an `Origin` header
+/// that does not match the request's `Host` header, and attaches defensive security headers.
+async fn security_headers_and_origin_guard(req: Request, next: Next) -> Response {
+    let is_mutating_api = req.uri().path().starts_with("/api/")
+        && (matches!(
+            *req.method(),
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        ) || req.uri().path() == "/api/pointer/ws");
+
+    if is_mutating_api {
+        if let Some(origin_raw) = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()) {
+            let host_raw = req
+                .headers()
+                .get(HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            let origin_host_port = url::Url::parse(origin_raw).ok().and_then(|u| {
+                let h = u.host_str()?.to_ascii_lowercase();
+                Some(match u.port() {
+                    Some(p) => format!("{h}:{p}"),
+                    None => h,
+                })
+            });
+            let expected_host = host_raw.trim().to_ascii_lowercase();
+            let origin_matches = origin_host_port
+                .as_deref()
+                .map(|oh| {
+                    oh == expected_host
+                        || expected_host
+                            .strip_suffix(":80")
+                            .or_else(|| expected_host.strip_suffix(":443"))
+                            .is_some_and(|stripped| stripped == oh)
+                })
+                .unwrap_or(false);
+            if !expected_host.is_empty() && !origin_matches {
+                return (StatusCode::FORBIDDEN, "Cross-origin request rejected").into_response();
+            }
+        }
+    }
+
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry(REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    resp
+}
 
 /// Prevents browsers on plain LAN HTTP (where Service Workers do not register) from
 /// serving stale `.css`/`.js`/`.html` from heuristic HTTP cache after a deploy.
@@ -58,6 +114,8 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .merge(telemetry_sse::router())
         .merge(macros_timers::router())
         .merge(diagnostics_rca::router())
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::from_fn(security_headers_and_origin_guard))
         .with_state(state)
 }
 

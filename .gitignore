@@ -11,8 +11,16 @@ target/
 !.env.example
 !.env.deploy.example
 
-# Local TLS certificates
+# Local TLS certificates & signing keys
 certs/
+*.pem
+*.der
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.apk
 
 # Local planning notes containing environment-specific identifiers
 *_plan.md

@@ -169,6 +169,92 @@ data class MacroStep(
 )
 
 @Serializable
+enum class AppThemePreset(
+    val displayName: String,
+    val subtitle: String,
+    val previewHex: String
+) {
+    AUTO_BRAND(
+        displayName = "Auto por TV",
+        subtitle = "Color según la marca activa",
+        previewHex = "#10B981"
+    ),
+    PURE_OLED(
+        displayName = "OLED Grafito",
+        subtitle = "Monocromo en negro puro",
+        previewHex = "#E4E4E7"
+    ),
+    CYBER_VIOLET(
+        displayName = "Cyber Violeta",
+        subtitle = "Púrpura eléctrico e índigo",
+        previewHex = "#8B5CF6"
+    ),
+    EMERALD_MATRIX(
+        displayName = "Esmeralda",
+        subtitle = "Verde esmeralda vibrante",
+        previewHex = "#10B981"
+    ),
+    CRIMSON_PULSE(
+        displayName = "Carmesí",
+        subtitle = "Rojo carmesí y rosa",
+        previewHex = "#E11D48"
+    ),
+    OCEAN_CYAN(
+        displayName = "Océano",
+        subtitle = "Cian y azul cielo",
+        previewHex = "#06B6D4"
+    ),
+    AMBER_GOLD(
+        displayName = "Ámbar",
+        subtitle = "Dorado cálido y naranja",
+        previewHex = "#F59E0B"
+    ),
+    DAYLIGHT(
+        displayName = "Claro / Día",
+        subtitle = "Tema claro de alto contraste",
+        previewHex = "#2563EB"
+    )
+}
+
+@Serializable
+enum class HapticStrength(
+    val displayName: String,
+    val shortLabel: String
+) {
+    OFF("Sin vibración", "Sin"),
+    LIGHT("Suave", "Suave"),
+    STRONG("Fuerte", "Fuerte")
+}
+
+@Serializable
+enum class ButtonScale(
+    val displayName: String
+) {
+    COMPACT("Compacto"),
+    NORMAL("Estándar"),
+    LARGE("Grande")
+}
+
+@Serializable
+enum class DefaultNavMode(
+    val displayName: String,
+    val shortLabel: String
+) {
+    DPAD("Cruceta D-Pad", "D-Pad"),
+    TRACKPAD("Trackpad / Magic", "Trackpad")
+}
+
+@Serializable
+data class AppearanceSettings(
+    val themePreset: AppThemePreset = AppThemePreset.AUTO_BRAND,
+    val pureBlackOled: Boolean = true,
+    val hapticStrength: HapticStrength = HapticStrength.LIGHT,
+    val buttonScale: ButtonScale = ButtonScale.NORMAL,
+    val hardwareVolumeKeys: Boolean = true,
+    val defaultNavMode: DefaultNavMode = DefaultNavMode.DPAD
+)
+
+@Serializable
 data class MacroDefinition(
     val id: String,
     val name: String,
@@ -177,7 +263,9 @@ data class MacroDefinition(
     val steps: List<MacroStep>,
     val isBuiltIn: Boolean = false
 ) {
-    fun usesInfoKey(): Boolean = steps.any { it.key == RemoteKey.INFO }
+    fun usesInfoKey(): Boolean = steps.any {
+        it.key == RemoteKey.INFO || it.key == RemoteKey.MENU || it.key == RemoteKey.GUIDE
+    }
 }
 
 data class SleepTimerState(
@@ -290,9 +378,13 @@ object DefaultMacros {
 
 object HomeScreenGuard {
     fun isRokuHome(activeApp: String?): Boolean {
-        if (activeApp.isNullOrBlank()) return false
-        val lower = activeApp.lowercase()
-        return lower == "roku" || lower.contains("roku home") || lower.contains("dynamic menu")
+        if (activeApp.isNullOrBlank()) return true
+        val lower = activeApp.trim().lowercase()
+        return lower == "roku" ||
+            lower == "home" ||
+            lower == "inicio" ||
+            lower.contains("roku home") ||
+            lower.contains("dynamic menu")
     }
 
     fun shouldBlock(device: TvDevice, liveState: TvLiveState, macro: MacroDefinition): Boolean {

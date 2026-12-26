@@ -1,6 +1,7 @@
 package com.multitv.remote.protocols.androidtv
 
 import android.content.Context
+import com.multitv.remote.data.SecretVault
 import com.multitv.remote.data.model.RemoteKey
 import com.multitv.remote.data.model.TvApp
 import com.multitv.remote.data.model.TvBrand
@@ -30,12 +31,15 @@ import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.charset.StandardCharsets
 import java.security.KeyFactory
+import java.security.MessageDigest
 import java.security.Principal
 import java.security.PrivateKey
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.spec.PKCS8EncodedKeySpec
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509KeyManager
@@ -67,8 +71,10 @@ class AndroidTvRemote2Driver(
 
     private class PendingPairingSession(
         val socket: SSLSocket,
+        val ip: String,
         val serverMod: ByteArray,
-        val serverExp: ByteArray
+        val serverExp: ByteArray,
+        val serverCertSha256: String
     ) {
         fun close() {
             runCatching { socket.close() }
@@ -82,28 +88,82 @@ class AndroidTvRemote2Driver(
             val certFile = File(context.filesDir, CERT_FILE_NAME)
             val keyFile = File(context.filesDir, KEY_FILE_NAME)
 
-            val (certDer, keyDer) = if (certFile.exists() && keyFile.exists()) {
-                certFile.readBytes() to keyFile.readBytes()
+            val loaded = if (certFile.exists() && keyFile.exists()) {
+                runCatching {
+                    val certDer = certFile.readBytes()
+                    val keyDer = readAndMigrateKeyFile(keyFile)
+                    buildClientIdentity(certDer, keyDer)
+                }.getOrNull()
             } else {
+                null
+            }
+
+            val identity = loaded ?: run {
                 val generated = AndroidTvProto.generateSelfSignedIdentity("MultiTV Remote")
                 certFile.writeBytes(generated.certDer)
-                keyFile.writeBytes(generated.privateKeyPkcs8Der)
-                generated.certDer to generated.privateKeyPkcs8Der
+                writeEncryptedKeyFile(keyFile, generated.privateKeyPkcs8Der)
+                buildClientIdentity(generated.certDer, generated.privateKeyPkcs8Der)
             }
 
-            val cf = CertificateFactory.getInstance("X.509")
-            val cert = cf.generateCertificate(ByteArrayInputStream(certDer)) as X509Certificate
-            val keySpec = PKCS8EncodedKeySpec(keyDer)
-            val privateKey = KeyFactory.getInstance("RSA").generatePrivate(keySpec)
-            val (mod, exp) = AndroidTvProto.extractRsaModExpFromCertDer(certDer)
-
-            return ClientIdentity(certDer, cert, privateKey, mod, exp).also {
-                cachedIdentity = it
-            }
+            cachedIdentity = identity
+            return identity
         }
     }
 
-    private fun openMtlsSocket(ip: String, port: Int, readTimeoutMs: Int): SSLSocket {
+    private fun buildClientIdentity(certDer: ByteArray, keyDer: ByteArray): ClientIdentity {
+        val cf = CertificateFactory.getInstance("X.509")
+        val cert = cf.generateCertificate(ByteArrayInputStream(certDer)) as X509Certificate
+        val keySpec = PKCS8EncodedKeySpec(keyDer)
+        val privateKey = KeyFactory.getInstance("RSA").generatePrivate(keySpec)
+        val (mod, exp) = AndroidTvProto.extractRsaModExpFromCertDer(certDer)
+        return ClientIdentity(certDer, cert, privateKey, mod, exp)
+    }
+
+    private fun readAndMigrateKeyFile(keyFile: File): ByteArray {
+        val raw = keyFile.readBytes()
+        val prefixBytes = SecretVault.PREFIX.toByteArray(StandardCharsets.UTF_8)
+        val isEncrypted = raw.size >= prefixBytes.size &&
+            prefixBytes.indices.all { raw[it] == prefixBytes[it] }
+        return if (isEncrypted) {
+            val decryptedB64 = SecretVault.decryptSecret(String(raw, StandardCharsets.UTF_8))
+            if (decryptedB64.isBlank()) {
+                throw IOException("No se pudo descifrar androidtv_key.der desde SecretVault")
+            }
+            Base64.getDecoder().decode(decryptedB64)
+        } else {
+            // Transparently migrate legacy plaintext DER key to AndroidKeyStore-encrypted storage
+            KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(raw))
+            runCatching { writeEncryptedKeyFile(keyFile, raw) }
+            raw
+        }
+    }
+
+    private fun writeEncryptedKeyFile(keyFile: File, keyDer: ByteArray) {
+        val b64 = Base64.getEncoder().encodeToString(keyDer)
+        val encrypted = SecretVault.encryptSecret(b64)
+        if (encrypted.startsWith(SecretVault.PREFIX)) {
+            keyFile.writeText(encrypted, StandardCharsets.UTF_8)
+        } else {
+            keyFile.writeBytes(keyDer)
+        }
+    }
+
+    private fun tofuFileFor(ip: String): File {
+        val safeIp = requirePrivateLanIp(ip)
+        return File(context.filesDir, "androidtv_tofu_$safeIp.sha256")
+    }
+
+    private fun certSha256Hex(certDer: ByteArray): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(certDer)
+            .joinToString("") { "%02x".format(it) }
+
+    private fun openMtlsSocket(
+        ip: String,
+        port: Int,
+        readTimeoutMs: Int,
+        verifyTofu: Boolean = false
+    ): SSLSocket {
         val identity = loadOrCreateIdentity()
         val keyManager = object : X509KeyManager {
             override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String> =
@@ -134,6 +194,24 @@ class AndroidTvRemote2Driver(
         sslSocket.connect(InetSocketAddress(ip, port), 5_000)
         sslSocket.soTimeout = readTimeoutMs
         sslSocket.startHandshake()
+
+        if (verifyTofu) {
+            val tofuFile = tofuFileFor(ip)
+            if (tofuFile.exists()) {
+                val pinned = runCatching { tofuFile.readText(StandardCharsets.UTF_8).trim() }
+                    .getOrDefault("")
+                if (pinned.isNotEmpty()) {
+                    val peerCert = sslSocket.session.peerCertificates.firstOrNull()
+                    val actual = peerCert?.encoded?.let { certSha256Hex(it) }
+                    if (actual == null || !actual.equals(pinned, ignoreCase = true)) {
+                        runCatching { sslSocket.close() }
+                        throw IOException(
+                            "El certificado TLS de Android TV ($ip) no coincide con la huella vinculada (TOFU). Re-vincula la TV."
+                        )
+                    }
+                }
+            }
+        }
         return sslSocket
     }
 
@@ -146,11 +224,13 @@ class AndroidTvRemote2Driver(
                 disconnect(device.id)
                 pendingPairings.remove(device.id)?.close()
 
-                val socket = openMtlsSocket(ip, AndroidTvProto.PAIRING_PORT, 15_000)
+                val socket = openMtlsSocket(ip, AndroidTvProto.PAIRING_PORT, 15_000, verifyTofu = false)
                 try {
                     val peerCert = socket.session.peerCertificates.firstOrNull()
                         ?: throw IOException("Android TV no presentó certificado TLS en :6467")
-                    val (serverMod, serverExp) = AndroidTvProto.extractRsaModExpFromCertDer(peerCert.encoded)
+                    val peerDer = peerCert.encoded
+                    val (serverMod, serverExp) = AndroidTvProto.extractRsaModExpFromCertDer(peerDer)
+                    val serverCertSha256 = certSha256Hex(peerDer)
 
                     val input = socket.inputStream
                     val output = socket.outputStream
@@ -184,7 +264,13 @@ class AndroidTvRemote2Driver(
 
                     // Keep :6467 socket open for completePairing(device, hexPin)!
                     socket.soTimeout = 120_000
-                    pendingPairings[device.id] = PendingPairingSession(socket, serverMod, serverExp)
+                    pendingPairings[device.id] = PendingPairingSession(
+                        socket = socket,
+                        ip = ip,
+                        serverMod = serverMod,
+                        serverExp = serverExp,
+                        serverCertSha256 = serverCertSha256
+                    )
 
                     PairingResult.PinRequired(
                         length = 6,
@@ -235,6 +321,8 @@ class AndroidTvRemote2Driver(
                 if (parsed.status != 200) {
                     throw IOException("Android TV rechazó el secreto de vinculación (status=${parsed.status})")
                 }
+                // Persist / update server TLS certificate SHA-256 fingerprint (TOFU) after verified pairing
+                tofuFileFor(pending.ip).writeText(pending.serverCertSha256, StandardCharsets.UTF_8)
                 pendingPairings.remove(device.id)?.close()
                 PairingResult.Paired()
             }.getOrElse { err ->
@@ -399,7 +487,7 @@ class AndroidTvRemote2Driver(
                 if (existing.isAlive) return@withLock existing
             }
             val ip = requirePrivateLanIp(device.ip)
-            val socket = openMtlsSocket(ip, AndroidTvProto.CONTROL_PORT, 8_000)
+            val socket = openMtlsSocket(ip, AndroidTvProto.CONTROL_PORT, 8_000, verifyTofu = true)
             val session = ControlSession(device.id, socket)
             try {
                 session.performStrictHandshakeAndStart()

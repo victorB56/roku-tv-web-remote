@@ -3,7 +3,6 @@ package com.multitv.remote.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +28,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Input
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -59,17 +59,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.multitv.remote.data.model.HapticStrength
 import com.multitv.remote.data.model.TvApp
 import com.multitv.remote.data.model.TvDevice
 import com.multitv.remote.data.model.VideoInput
+import com.multitv.remote.ui.theme.LocalAppAppearance
 import com.multitv.remote.ui.theme.LocalBrandPalette
 import com.multitv.remote.ui.theme.PowerRed
-import com.multitv.remote.ui.theme.SheetSurface
 import com.multitv.remote.ui.theme.StatusAmber
 import com.multitv.remote.ui.theme.StatusGreen
-import com.multitv.remote.ui.theme.TextMuted
-import com.multitv.remote.ui.theme.TextPrimary
-import com.multitv.remote.ui.theme.TextSecondary
 import com.multitv.remote.ui.theme.brandPaletteFor
 import com.multitv.remote.ui.theme.parseHexColor
 
@@ -82,12 +80,13 @@ fun TvSelectorPill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalBrandPalette.current
     Surface(
         onClick = onClick,
         modifier = modifier,
         shape = RoundedCornerShape(20.dp),
-        color = Color(0xFF18181F),
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f))
+        color = palette.card,
+        border = BorderStroke(1.dp, palette.border)
     ) {
         Row(
             modifier = Modifier
@@ -114,7 +113,7 @@ fun TvSelectorPill(
                         } else {
                             "Sin TV configurada"
                         },
-                        color = TextPrimary,
+                        color = palette.textPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.ExtraBold,
                         maxLines = 1,
@@ -123,7 +122,7 @@ fun TvSelectorPill(
                     if (showSubtitle && device != null) {
                         Text(
                             text = device.model.ifBlank { device.name },
-                            color = TextSecondary,
+                            color = palette.textSecondary,
                             fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -136,7 +135,7 @@ fun TvSelectorPill(
                 if (!trailingText.isNullOrBlank()) {
                     Text(
                         text = trailingText,
-                        color = TextSecondary,
+                        color = palette.textSecondary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -144,7 +143,7 @@ fun TvSelectorPill(
                 Icon(
                     imageVector = Icons.Rounded.KeyboardArrowDown,
                     contentDescription = "Cambiar televisor",
-                    tint = TextSecondary,
+                    tint = palette.textSecondary,
                     modifier = Modifier.size(18.dp)
                 )
             }
@@ -160,16 +159,18 @@ fun TvPickerSheet(
     onSelectDevice: (TvDevice) -> Unit,
     onDeleteDevice: (TvDevice) -> Unit,
     onAddNewTv: () -> Unit,
+    onOpenAppearance: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val appPalette = LocalBrandPalette.current
     var pendingDelete by remember { mutableStateOf<TvDevice?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = SheetSurface,
-        contentColor = TextPrimary,
+        containerColor = appPalette.sheetSurface,
+        contentColor = appPalette.textPrimary,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
         Column(
@@ -178,18 +179,58 @@ fun TvPickerSheet(
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 26.dp)
         ) {
-            Text(
-                text = "Elegir Televisor",
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Black,
-                color = TextPrimary
-            )
-            Text(
-                text = "Toca una TV para cambiar el control y el tema al instante",
-                fontSize = 12.sp,
-                color = TextSecondary,
-                modifier = Modifier.padding(top = 2.dp, bottom = 14.dp)
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Elegir Televisor",
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.Black,
+                        color = appPalette.textPrimary
+                    )
+                    Text(
+                        text = "Toca una TV para cambiar el control al instante",
+                        fontSize = 12.sp,
+                        color = appPalette.textSecondary,
+                        modifier = Modifier.padding(top = 2.dp)
+                    )
+                }
+                if (onOpenAppearance != null) {
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        onClick = {
+                            onDismiss()
+                            onOpenAppearance()
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        color = appPalette.accentDim,
+                        border = BorderStroke(1.dp, appPalette.accent.copy(alpha = 0.6f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Palette,
+                                contentDescription = "Tema y Personalización",
+                                tint = appPalette.accentBright,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Tema",
+                                color = appPalette.textPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
 
             LazyColumn(
                 modifier = Modifier.heightIn(max = 360.dp),
@@ -197,17 +238,21 @@ fun TvPickerSheet(
             ) {
                 itemsIndexed(devices, key = { _, d -> d.id }) { _, device ->
                     val isActive = device.id == activeDeviceId
-                    val palette = brandPaletteFor(device.brand)
+                    val brandPalette = brandPaletteFor(device.brand)
                     Surface(
                         onClick = {
                             onSelectDevice(device)
                             onDismiss()
                         },
                         shape = RoundedCornerShape(20.dp),
-                        color = if (isActive) palette.card else Color(0xFF1F202B),
+                        color = if (isActive) {
+                            if (appPalette.isLight) appPalette.accentDim else brandPalette.card
+                        } else {
+                            appPalette.controlSurface
+                        },
                         border = BorderStroke(
                             width = if (isActive) 1.5.dp else 1.dp,
-                            color = if (isActive) palette.accent else Color.White.copy(alpha = 0.1f)
+                            color = if (isActive) brandPalette.accent else appPalette.border.copy(alpha = 0.45f)
                         )
                     ) {
                         Row(
@@ -220,14 +265,14 @@ fun TvPickerSheet(
                                 modifier = Modifier
                                     .size(42.dp)
                                     .clip(RoundedCornerShape(14.dp))
-                                    .background(palette.accentDim)
-                                    .border(1.dp, palette.accent.copy(alpha = 0.5f), RoundedCornerShape(14.dp)),
+                                    .background(brandPalette.accentDim)
+                                    .border(1.dp, brandPalette.accent.copy(alpha = 0.5f), RoundedCornerShape(14.dp)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Tv,
                                     contentDescription = null,
-                                    tint = palette.accentBright,
+                                    tint = if (appPalette.isLight) brandPalette.accent else brandPalette.accentBright,
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
@@ -235,7 +280,7 @@ fun TvPickerSheet(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "${device.room} · ${device.brand.displayName}",
-                                    color = TextPrimary,
+                                    color = appPalette.textPrimary,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     maxLines = 1,
@@ -243,7 +288,7 @@ fun TvPickerSheet(
                                 )
                                 Text(
                                     text = "${device.name} · ${device.ip}",
-                                    color = TextSecondary,
+                                    color = appPalette.textSecondary,
                                     fontSize = 11.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -252,11 +297,11 @@ fun TvPickerSheet(
                             Spacer(Modifier.width(8.dp))
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
-                                color = if (isActive) palette.accent else Color.White.copy(alpha = 0.08f)
+                                color = if (isActive) brandPalette.accent else appPalette.textPrimary.copy(alpha = 0.08f)
                             ) {
                                 Text(
                                     text = if (isActive) "Activa ✓" else "Usar",
-                                    color = Color.White,
+                                    color = if (isActive) Color.White else appPalette.textPrimary,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
@@ -269,7 +314,7 @@ fun TvPickerSheet(
                                 Icon(
                                     imageVector = Icons.Rounded.DeleteOutline,
                                     contentDescription = "Eliminar TV",
-                                    tint = TextMuted,
+                                    tint = appPalette.textMuted,
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -289,8 +334,8 @@ fun TvPickerSheet(
                     .height(50.dp),
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = LocalBrandPalette.current.accent,
-                    contentColor = Color.White
+                    containerColor = appPalette.accent,
+                    contentColor = appPalette.onAccent
                 )
             ) {
                 Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -303,9 +348,9 @@ fun TvPickerSheet(
     pendingDelete?.let { target ->
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
-            containerColor = SheetSurface,
-            titleContentColor = TextPrimary,
-            textContentColor = TextSecondary,
+            containerColor = appPalette.sheetSurface,
+            titleContentColor = appPalette.textPrimary,
+            textContentColor = appPalette.textSecondary,
             title = { Text("¿Eliminar televisor?", fontWeight = FontWeight.Black) },
             text = {
                 Text("Se borrará \"${target.room} · ${target.name}\" y su vinculación local de este teléfono.")
@@ -322,7 +367,7 @@ fun TvPickerSheet(
             },
             dismissButton = {
                 TextButton(onClick = { pendingDelete = null }) {
-                    Text("Cancelar", color = TextSecondary)
+                    Text("Cancelar", color = appPalette.textSecondary)
                 }
             }
         )
@@ -343,8 +388,8 @@ fun VideoInputsSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = SheetSurface,
-        contentColor = TextPrimary,
+        containerColor = palette.sheetSurface,
+        contentColor = palette.textPrimary,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
         Column(
@@ -357,12 +402,12 @@ fun VideoInputsSheet(
                 text = "Entradas de Video",
                 fontSize = 19.sp,
                 fontWeight = FontWeight.Black,
-                color = TextPrimary
+                color = palette.textPrimary
             )
             Text(
                 text = "Selecciona el puerto HDMI o señal de TV",
                 fontSize = 12.sp,
-                color = TextSecondary,
+                color = palette.textSecondary,
                 modifier = Modifier.padding(top = 2.dp, bottom = 14.dp)
             )
 
@@ -379,10 +424,14 @@ fun VideoInputsSheet(
                             onDismiss()
                         },
                         shape = RoundedCornerShape(18.dp),
-                        color = if (isActive) palette.card else Color(0xFF1F202B),
+                        color = if (isActive) {
+                            if (palette.isLight) palette.accentDim else palette.card
+                        } else {
+                            palette.controlSurface
+                        },
                         border = BorderStroke(
                             width = if (isActive) 1.5.dp else 1.dp,
-                            color = if (isActive) palette.accent else Color.White.copy(alpha = 0.1f)
+                            color = if (isActive) palette.accent else palette.border.copy(alpha = 0.45f)
                         )
                     ) {
                         Row(
@@ -395,13 +444,13 @@ fun VideoInputsSheet(
                                 modifier = Modifier
                                     .size(40.dp)
                                     .clip(RoundedCornerShape(12.dp))
-                                    .background(if (isActive) palette.accentDim else Color.White.copy(alpha = 0.06f)),
+                                    .background(if (isActive) palette.accentDim else palette.textPrimary.copy(alpha = 0.06f)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Input,
                                     contentDescription = null,
-                                    tint = if (isActive) palette.accentBright else TextSecondary
+                                    tint = if (isActive) palette.accentBright else palette.textSecondary
                                 )
                             }
                             Spacer(Modifier.width(12.dp))
@@ -410,13 +459,13 @@ fun VideoInputsSheet(
                                     text = input.label,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.ExtraBold,
-                                    color = TextPrimary
+                                    color = palette.textPrimary
                                 )
                                 if (input.subtitle.isNotBlank()) {
                                     Text(
                                         text = input.subtitle,
                                         fontSize = 12.sp,
-                                        color = TextSecondary
+                                        color = palette.textSecondary
                                     )
                                 }
                             }
@@ -427,7 +476,7 @@ fun VideoInputsSheet(
                                 ) {
                                     Text(
                                         text = "Activa ✓",
-                                        color = Color.White,
+                                        color = palette.onAccent,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.ExtraBold,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
@@ -459,8 +508,8 @@ fun EasyAppsCustomizerSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = SheetSurface,
-        contentColor = TextPrimary,
+        containerColor = palette.sheetSurface,
+        contentColor = palette.textPrimary,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
         Column(
@@ -473,12 +522,12 @@ fun EasyAppsCustomizerSheet(
                 text = "Personalizar Accesos Rápidos",
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Black,
-                color = TextPrimary
+                color = palette.textPrimary
             )
             Text(
                 text = "Elige cuántas apps aparecen en Modo Fácil, su orden y visibilidad",
                 fontSize = 12.sp,
-                color = TextSecondary,
+                color = palette.textSecondary,
                 modifier = Modifier.padding(top = 2.dp, bottom = 12.dp)
             )
 
@@ -486,7 +535,7 @@ fun EasyAppsCustomizerSheet(
                 text = "Cantidad visible",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
-                color = TextSecondary,
+                color = palette.textSecondary,
                 modifier = Modifier.padding(bottom = 8.dp)
             )
             Row(
@@ -499,10 +548,10 @@ fun EasyAppsCustomizerSheet(
                         onClick = { onSelectLimit(value) },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(14.dp),
-                        color = if (selected) palette.accent else Color(0xFF232533),
+                        color = if (selected) palette.accent else palette.controlSurface,
                         border = BorderStroke(
                             1.dp,
-                            if (selected) Color.White.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.08f)
+                            if (selected) palette.accentBright else palette.border.copy(alpha = 0.45f)
                         )
                     ) {
                         Box(
@@ -511,7 +560,7 @@ fun EasyAppsCustomizerSheet(
                         ) {
                             Text(
                                 text = label,
-                                color = Color.White,
+                                color = if (selected) palette.onAccent else palette.textPrimary,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
@@ -530,8 +579,8 @@ fun EasyAppsCustomizerSheet(
                     val appBg = parseHexColor(app.bgHex)
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = if (app.isHidden) Color(0xFF14151D) else Color(0xFF202230),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
+                        color = if (app.isHidden) palette.surface else palette.controlSurface,
+                        border = BorderStroke(1.dp, palette.border.copy(alpha = 0.4f))
                     ) {
                         Row(
                             modifier = Modifier
@@ -556,7 +605,7 @@ fun EasyAppsCustomizerSheet(
                             Spacer(Modifier.width(10.dp))
                             Text(
                                 text = app.name,
-                                color = if (app.isHidden) TextMuted else TextPrimary,
+                                color = if (app.isHidden) palette.textMuted else palette.textPrimary,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
@@ -571,7 +620,7 @@ fun EasyAppsCustomizerSheet(
                                 Icon(
                                     imageVector = Icons.Rounded.ArrowUpward,
                                     contentDescription = "Subir",
-                                    tint = if (index > 0) TextPrimary else TextMuted.copy(alpha = 0.35f),
+                                    tint = if (index > 0) palette.textPrimary else palette.textMuted.copy(alpha = 0.35f),
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
@@ -583,7 +632,7 @@ fun EasyAppsCustomizerSheet(
                                 Icon(
                                     imageVector = Icons.Rounded.ArrowDownward,
                                     contentDescription = "Bajar",
-                                    tint = if (index < apps.lastIndex) TextPrimary else TextMuted.copy(alpha = 0.35f),
+                                    tint = if (index < apps.lastIndex) palette.textPrimary else palette.textMuted.copy(alpha = 0.35f),
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
@@ -591,10 +640,10 @@ fun EasyAppsCustomizerSheet(
                             Surface(
                                 onClick = { onToggleHidden(app.id) },
                                 shape = RoundedCornerShape(999.dp),
-                                color = if (app.isHidden) Color(0xFF2B2D3C) else palette.accentDim,
+                                color = if (app.isHidden) palette.surface else palette.accentDim,
                                 border = BorderStroke(
                                     1.dp,
-                                    if (app.isHidden) Color.White.copy(alpha = 0.1f) else palette.accent
+                                    if (app.isHidden) palette.border.copy(alpha = 0.45f) else palette.accent
                                 )
                             ) {
                                 Row(
@@ -605,12 +654,12 @@ fun EasyAppsCustomizerSheet(
                                     Icon(
                                         imageVector = if (app.isHidden) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
                                         contentDescription = null,
-                                        tint = if (app.isHidden) TextMuted else palette.accentBright,
+                                        tint = if (app.isHidden) palette.textMuted else palette.accentBright,
                                         modifier = Modifier.size(13.dp)
                                     )
                                     Text(
                                         text = if (app.isHidden) "Oculta" else "Visible",
-                                        color = if (app.isHidden) TextMuted else Color.White,
+                                        color = if (app.isHidden) palette.textMuted else palette.textPrimary,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold
                                     )
@@ -628,11 +677,14 @@ fun EasyAppsCustomizerSheet(
                     .fillMaxWidth()
                     .height(48.dp),
                 shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent)
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.accent,
+                    contentColor = palette.onAccent
+                )
             ) {
                 Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Listo", fontWeight = FontWeight.ExtraBold, color = Color.White)
+                Text("Listo", fontWeight = FontWeight.ExtraBold)
             }
         }
     }
@@ -649,13 +701,24 @@ fun NumpadSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val palette = LocalBrandPalette.current
+    val appearance = LocalAppAppearance.current
     val haptic = LocalHapticFeedback.current
+
+    fun fireHaptic(strongAction: Boolean = false) {
+        when (appearance.hapticStrength) {
+            HapticStrength.OFF -> Unit
+            HapticStrength.LIGHT -> haptic.performHapticFeedback(
+                if (strongAction) HapticFeedbackType.LongPress else HapticFeedbackType.TextHandleMove
+            )
+            HapticStrength.STRONG -> haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = SheetSurface,
-        contentColor = TextPrimary,
+        containerColor = palette.sheetSurface,
+        contentColor = palette.textPrimary,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
         Column(
@@ -669,13 +732,13 @@ fun NumpadSheet(
                 text = "Marcar Número de Canal",
                 fontSize = 19.sp,
                 fontWeight = FontWeight.Black,
-                color = TextPrimary
+                color = palette.textPrimary
             )
 
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(18.dp),
-                color = Color(0xFF0C0D12),
+                color = palette.surface,
                 border = BorderStroke(1.5.dp, palette.accent.copy(alpha = 0.6f))
             ) {
                 Row(
@@ -687,7 +750,7 @@ fun NumpadSheet(
                 ) {
                     Text(
                         text = "CANAL",
-                        color = TextSecondary,
+                        color = palette.textSecondary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.ExtraBold
                     )
@@ -714,20 +777,20 @@ fun NumpadSheet(
                     row.forEach { digit ->
                         Surface(
                             onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                fireHaptic()
                                 onDigit(digit)
                             },
                             modifier = Modifier
                                 .weight(1f)
                                 .height(62.dp),
                             shape = RoundedCornerShape(18.dp),
-                            color = Color(0xFF232533),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                            color = palette.controlSurface,
+                            border = BorderStroke(1.dp, palette.border.copy(alpha = 0.5f))
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Text(
                                     text = digit.toString(),
-                                    color = Color.White,
+                                    color = palette.textPrimary,
                                     fontSize = 24.sp,
                                     fontWeight = FontWeight.Black
                                 )
@@ -743,38 +806,38 @@ fun NumpadSheet(
             ) {
                 OutlinedButton(
                     onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        fireHaptic()
                         onBackspace()
                     },
                     modifier = Modifier
                         .weight(1f)
                         .height(62.dp),
                     shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                    border = BorderStroke(1.dp, palette.border.copy(alpha = 0.6f)),
                     contentPadding = PaddingValues(0.dp)
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.Backspace,
                         contentDescription = "Borrar dígito",
-                        tint = TextPrimary
+                        tint = palette.textPrimary
                     )
                 }
                 Surface(
                     onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        fireHaptic()
                         onDigit(0)
                     },
                     modifier = Modifier
                         .weight(1f)
                         .height(62.dp),
                     shape = RoundedCornerShape(18.dp),
-                    color = Color(0xFF232533),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                    color = palette.controlSurface,
+                    border = BorderStroke(1.dp, palette.border.copy(alpha = 0.5f))
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Text(
                             text = "0",
-                            color = Color.White,
+                            color = palette.textPrimary,
                             fontSize = 24.sp,
                             fontWeight = FontWeight.Black
                         )
@@ -782,7 +845,7 @@ fun NumpadSheet(
                 }
                 Button(
                     onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        fireHaptic(strongAction = true)
                         onSubmit()
                         onDismiss()
                     },
@@ -793,7 +856,7 @@ fun NumpadSheet(
                     shape = RoundedCornerShape(18.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = palette.accent,
-                        contentColor = Color.White
+                        contentColor = palette.onAccent
                     ),
                     contentPadding = PaddingValues(0.dp)
                 ) {

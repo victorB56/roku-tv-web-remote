@@ -424,6 +424,13 @@ impl PureRustAdbAdapter {
         keys: &AdbKeyPair,
         uri: &str,
     ) -> Result<(), AppError> {
+        if uri.is_empty() || uri.chars().any(char::is_control) {
+            return Err(DiagnosticIncident::invalid_request(
+                "URI inválida para Fire TV ADB (caracteres de control no permitidos).",
+                "Usa una URL http/https válida sin saltos de línea.",
+            )
+            .into());
+        }
         let safe_uri = uri.replace('\'', "'\\''");
         let _ = self
             .run_shell(
@@ -482,6 +489,9 @@ impl PureRustAdbAdapter {
 pub fn escape_adb_input_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 2);
     for ch in text.chars() {
+        if ch.is_control() {
+            continue;
+        }
         match ch {
             ' ' => out.push_str("%s"),
             '\\' | '"' | '\'' | '$' | '`' | '&' | ';' | '|' | '<' | '>' | '(' | ')' | '*' | '?'

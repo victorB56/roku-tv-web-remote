@@ -11,7 +11,9 @@ import com.multitv.remote.protocols.PairingResult
 import com.multitv.remote.protocols.TvDriver
 import com.multitv.remote.protocols.WolSender
 import com.multitv.remote.protocols.createLanOkHttpClient
+import com.multitv.remote.protocols.isSafePathSegment
 import com.multitv.remote.protocols.requirePrivateLanIp
+import com.multitv.remote.protocols.requireSafePathSegment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,10 +23,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
-import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 
@@ -142,10 +144,22 @@ class RokuEcpDriver(
                     .filter { it.type.equals("appl", ignoreCase = true) }
                     .map { entry ->
                         val cleanName = normalizeLabel(entry.name)
+                        val iconUrl = if (isSafePathSegment(entry.id)) {
+                            HttpUrl.Builder()
+                                .scheme("http")
+                                .host(ip)
+                                .port(8060)
+                                .addPathSegments("query/icon")
+                                .addPathSegment(entry.id)
+                                .build()
+                                .toString()
+                        } else {
+                            null
+                        }
                         TvApp(
                             id = entry.id,
                             name = cleanName,
-                            iconUrl = "http://$ip:8060/query/icon/${entry.id}",
+                            iconUrl = iconUrl,
                             bgHex = appColorHex(entry.id, cleanName),
                             abbr = cleanName.take(2).uppercase()
                         )
@@ -157,7 +171,16 @@ class RokuEcpDriver(
         withContext(Dispatchers.IO) {
             runCatching {
                 val ip = requirePrivateLanIp(device.ip)
-                httpPost("http://$ip:8060/launch/${URLEncoder.encode(appId, "UTF-8")}")
+                val safeAppId = requireSafePathSegment(appId, "appId")
+                val url = HttpUrl.Builder()
+                    .scheme("http")
+                    .host(ip)
+                    .port(8060)
+                    .addPathSegment("launch")
+                    .addPathSegment(safeAppId)
+                    .build()
+                    .toString()
+                httpPost(url)
             }
         }
 

@@ -280,12 +280,13 @@ export function initDiagnosticsFeature({ transport, store, onRcaError, onOpenSet
         qrTvMeta.textContent = `${info.tv_name || 'Roku TV'} · Serial ${info.tv_serial || '—'} · ${info.tv_location || 'Sin habitación'}`;
       }
       if (qrSvgContainer && info.qr_svg) {
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(info.qr_svg, 'image/svg+xml');
-        const svgEl = doc.documentElement;
-        if (svgEl && svgEl.tagName.toLowerCase() === 'svg') {
-          qrSvgContainer.replaceChildren(document.importNode(svgEl, true));
-        }
+        const img = document.createElement('img');
+        img.alt = 'Código QR LAN';
+        img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(info.qr_svg)}`;
+        img.style.width = '100%';
+        img.style.height = 'auto';
+        img.style.display = 'block';
+        qrSvgContainer.replaceChildren(img);
       }
     } catch (err) {
       onRcaError(err);

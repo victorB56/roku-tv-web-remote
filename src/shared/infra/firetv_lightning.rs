@@ -32,6 +32,7 @@ impl FireTvLightningGateway {
     pub fn new() -> Result<Self, AppError> {
         let dial_client = Client::builder()
             .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(2)
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(4))
@@ -45,6 +46,7 @@ impl FireTvLightningGateway {
 
         let tls_client = Client::builder()
             .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(4)
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(5))
@@ -317,6 +319,18 @@ impl FireTvGateway for FireTvLightningGateway {
         token: &str,
         package_name: &str,
     ) -> Result<(), AppError> {
+        if package_name.is_empty()
+            || package_name.contains("..")
+            || !package_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(DiagnosticIncident::invalid_request(
+                format!("Paquete Fire TV inválido: '{package_name}'"),
+                "Usa un identificador de paquete válido.",
+            )
+            .into());
+        }
         let url = format!("{}/v1/FireTV/app/{package_name}", Self::base_https(ip));
         self.post_empty_url(&url, Some(token)).await
     }
@@ -347,29 +361,52 @@ impl FireTvGateway for FireTvLightningGateway {
         let resolved_url = if icon_uri.starts_with('/') {
             format!("{}{}", Self::base_https(ip), icon_uri)
         } else {
-            let parsed = url::Url::parse(icon_uri).map_err(|e| {
-                AppError::from(DiagnosticIncident::firetv_request_failed(
-                    icon_uri,
-                    format!("URI de icono inválida: {e}"),
-                ))
-            })?;
-            // If icon URL points to an IP literal, enforce RFC-1918; if it's an Amazon CDN hostname
-            // returned by appsV2, allow HTTPS download only via safe client.
-            if let Some(url::Host::Ipv4(v4)) = parsed.host() {
-                PrivateIpv4::new(v4)?;
-            }
             icon_uri.to_string()
         };
 
-        let is_local_https = resolved_url.starts_with(&Self::base_https(ip));
+        let parsed = url::Url::parse(&resolved_url).map_err(|e| {
+            AppError::from(DiagnosticIncident::firetv_request_failed(
+                icon_uri,
+                format!("URI de icono inválida: {e}"),
+            ))
+        })?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(DiagnosticIncident::rfc1918_security_reject(icon_uri).into());
+        }
+
+        let is_local_https = match parsed.host() {
+            Some(url::Host::Ipv4(v4)) => {
+                PrivateIpv4::new(v4)?;
+                parsed.scheme().eq_ignore_ascii_case("https")
+                    && v4 == ip.inner()
+                    && parsed.port_or_known_default() == Some(FIRETV_LIGHTNING_PORT)
+            }
+            Some(url::Host::Domain(domain)) => {
+                let lower = domain.to_ascii_lowercase();
+                let allowed_cdn = lower == "media-amazon.com"
+                    || lower.ends_with(".media-amazon.com")
+                    || lower == "ssl-images-amazon.com"
+                    || lower.ends_with(".ssl-images-amazon.com")
+                    || lower == "images-amazon.com"
+                    || lower.ends_with(".images-amazon.com");
+                if !parsed.scheme().eq_ignore_ascii_case("https") || !allowed_cdn {
+                    return Err(DiagnosticIncident::rfc1918_security_reject(icon_uri).into());
+                }
+                false
+            }
+            _ => {
+                return Err(DiagnosticIncident::rfc1918_security_reject(icon_uri).into());
+            }
+        };
+
         let mut req = if is_local_https {
-            let mut r = self.tls_client.get(&resolved_url);
+            let mut r = self.tls_client.get(parsed.as_str());
             if let Ok(headers) = Self::lightning_headers(token) {
                 r = r.headers(headers);
             }
             r
         } else {
-            self.dial_client.get(&resolved_url)
+            self.dial_client.get(parsed.as_str())
         };
         req = req.header(USER_AGENT, FIRETV_USER_AGENT);
 

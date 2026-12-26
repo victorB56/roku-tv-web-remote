@@ -380,6 +380,16 @@ impl FireTvConfig {
             .map(str::trim)
             .is_some_and(|t| !t.is_empty())
     }
+
+    pub fn redacted_for_summary(&self) -> Self {
+        let mut clone = self.clone();
+        if clone.has_client_token() {
+            clone.client_token = Some("***paired***".to_string());
+        } else {
+            clone.client_token = None;
+        }
+        clone
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

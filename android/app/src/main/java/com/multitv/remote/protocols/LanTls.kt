@@ -1,17 +1,32 @@
 package com.multitv.remote.protocols
 
+import okhttp3.Call
+import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.Request
 import java.io.IOException
+import java.net.InetAddress
+import java.net.UnknownHostException
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
+
+private val ALLOWED_AMAZON_CDN_DOMAINS = listOf(
+    "media-amazon.com",
+    "ssl-images-amazon.com",
+    "images-amazon.com"
+)
+
+private val SAFE_PATH_SEGMENT_REGEX = Regex("^[A-Za-z0-9._-]+$")
 
 /**
  * Validates that [ip] is a unicast RFC-1918 private IPv4 address.
@@ -59,6 +74,77 @@ fun requirePrivateLanIp(ip: String): String {
 }
 
 /**
+ * Validates that [host] is an allowed Amazon Fire TV app-art CDN domain or subdomain.
+ */
+fun isAllowedAmazonCdnHost(host: String): Boolean {
+    val normalized = host.trim().lowercase(Locale.US)
+    if (normalized.isEmpty() || normalized.endsWith(".")) return false
+    return ALLOWED_AMAZON_CDN_DOMAINS.any { domain ->
+        normalized == domain || normalized.endsWith(".$domain")
+    }
+}
+
+/**
+ * Validates that [url] is an HTTPS URL targeting an allowed Amazon CDN domain.
+ */
+fun isAllowedAmazonCdnUrl(url: String): Boolean {
+    val parsed = url.trim().toHttpUrlOrNull() ?: return false
+    return parsed.scheme == "https" && isAllowedAmazonCdnHost(parsed.host)
+}
+
+/**
+ * Validates that an icon URL returned by a TV driver points strictly to [deviceIp]
+ * (http/https on the same RFC-1918 TV) or, when [allowAmazonCdn] is true, an HTTPS
+ * Amazon CDN host.
+ */
+fun isAllowedDeviceIconUrl(
+    url: String,
+    deviceIp: String,
+    allowAmazonCdn: Boolean = false
+): Boolean {
+    val parsed = url.trim().toHttpUrlOrNull() ?: return false
+    val host = parsed.host
+    val expectedIp = deviceIp.trim()
+    if (host == expectedIp && isPrivateLanIp(host) && (parsed.scheme == "http" || parsed.scheme == "https")) {
+        return true
+    }
+    if (allowAmazonCdn && parsed.scheme == "https" && isAllowedAmazonCdnHost(host)) {
+        return true
+    }
+    return false
+}
+
+/**
+ * Validates an app ID / package name path segment against `^[A-Za-z0-9._-]+$`
+ * while rejecting path traversal (`..`).
+ */
+fun isSafePathSegment(value: String): Boolean {
+    val trimmed = value.trim()
+    return trimmed.isNotEmpty() && !trimmed.contains("..") && SAFE_PATH_SEGMENT_REGEX.matches(trimmed)
+}
+
+fun requireSafePathSegment(value: String, label: String = "appId"): String {
+    val trimmed = value.trim()
+    require(isSafePathSegment(trimmed)) {
+        "Invalid $label path segment"
+    }
+    return trimmed
+}
+
+/**
+ * Custom DNS resolver for LAN-only clients: rejects hostnames and only parses
+ * literal RFC-1918 IPv4 addresses without performing external DNS lookups.
+ */
+private val lanOnlyDns = object : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+        if (!isPrivateLanIp(hostname)) {
+            throw UnknownHostException("Blocked DNS lookup for non-private LAN host: $hostname")
+        }
+        return listOf(InetAddress.getByName(hostname))
+    }
+}
+
+/**
  * TrustManager accepting self-signed device certificates strictly for local LAN TVs.
  * Must always be paired with [createLanHostnameVerifier] and [isPrivateLanIp] checks.
  */
@@ -87,7 +173,8 @@ fun createLanSslSocketFactory(
 
 /**
  * Builds an [OkHttpClient] that accepts self-signed TLS certificates ONLY for
- * validated RFC-1918 private LAN hosts, rejecting any outbound request to non-LAN hosts.
+ * validated RFC-1918 private LAN hosts, rejecting redirects, DNS hostnames,
+ * and any outbound request to non-LAN hosts.
  */
 fun createLanOkHttpClient(
     connectTimeoutMs: Long = 5_000L,
@@ -109,7 +196,11 @@ fun createLanOkHttpClient(
     val builder = OkHttpClient.Builder()
         .sslSocketFactory(sslSocketFactory, trustManager)
         .hostnameVerifier(createLanHostnameVerifier())
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .dns(lanOnlyDns)
         .addInterceptor(lanGuardInterceptor)
+        .addNetworkInterceptor(lanGuardInterceptor)
         .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
         .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
         .writeTimeout(writeTimeoutMs, TimeUnit.MILLISECONDS)
@@ -121,4 +212,97 @@ fun createLanOkHttpClient(
         builder.protocols(protocols)
     }
     return builder.build()
+}
+
+/**
+ * Dual-routing [Call.Factory] for Coil app-icon loading:
+ * - RFC-1918 private LAN IPs -> [createLanOkHttpClient] (self-signed LAN TLS, no redirects).
+ * - HTTPS Amazon CDN domains (`media-amazon.com`, `ssl-images-amazon.com`, `images-amazon.com`) ->
+ *   standard CA-verified HTTPS-only [OkHttpClient] (no redirects, DNS rebinding guard).
+ * - Everything else -> rejected immediately without network I/O (prevents SSRF).
+ */
+fun createCoilRoutingOkHttpClient(
+    connectTimeoutMs: Long = 3_000L,
+    readTimeoutMs: Long = 5_000L,
+    writeTimeoutMs: Long = 3_000L
+): Call.Factory {
+    val lanClient = createLanOkHttpClient(
+        connectTimeoutMs = connectTimeoutMs,
+        readTimeoutMs = readTimeoutMs,
+        writeTimeoutMs = writeTimeoutMs
+    )
+
+    val amazonCdnGuard = Interceptor { chain ->
+        val url = chain.request().url
+        if (url.scheme != "https" || !isAllowedAmazonCdnHost(url.host)) {
+            throw IOException("Blocked outbound Coil request to disallowed host: ${url.scheme}://${url.host}")
+        }
+        chain.proceed(chain.request())
+    }
+
+    val amazonCdnDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            if (!isAllowedAmazonCdnHost(hostname)) {
+                throw UnknownHostException("Blocked DNS lookup for non-Amazon CDN host: $hostname")
+            }
+            val filtered = Dns.SYSTEM.lookup(hostname).filter { addr ->
+                !addr.isLoopbackAddress &&
+                    !addr.isLinkLocalAddress &&
+                    !addr.isSiteLocalAddress &&
+                    !addr.isAnyLocalAddress &&
+                    !addr.isMulticastAddress
+            }
+            if (filtered.isEmpty()) {
+                throw UnknownHostException("Blocked DNS rebinding to non-public address for $hostname")
+            }
+            return filtered
+        }
+    }
+
+    val amazonCdnClient = OkHttpClient.Builder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .dns(amazonCdnDns)
+        .addInterceptor(amazonCdnGuard)
+        .addNetworkInterceptor(amazonCdnGuard)
+        .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+        .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+        .writeTimeout(writeTimeoutMs, TimeUnit.MILLISECONDS)
+        .build()
+
+    val rejectClient = OkHttpClient.Builder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .addInterceptor { chain ->
+            val url = chain.request().url
+            throw IOException("Blocked disallowed Coil URL: ${url.scheme}://${url.host}")
+        }
+        .build()
+
+    return object : Call.Factory {
+        override fun newCall(request: Request): Call {
+            val url = request.url
+            val host = url.host
+            return when {
+                isPrivateLanIp(host) && (url.scheme == "http" || url.scheme == "https") ->
+                    lanClient.newCall(request)
+                url.scheme == "https" && isAllowedAmazonCdnHost(host) ->
+                    amazonCdnClient.newCall(request)
+                else ->
+                    rejectClient.newCall(request)
+            }
+        }
+    }
+}
+
+object LanTls {
+    fun createCoilRoutingOkHttpClient(
+        connectTimeoutMs: Long = 3_000L,
+        readTimeoutMs: Long = 5_000L,
+        writeTimeoutMs: Long = 3_000L
+    ): Call.Factory = com.multitv.remote.protocols.createCoilRoutingOkHttpClient(
+        connectTimeoutMs = connectTimeoutMs,
+        readTimeoutMs = readTimeoutMs,
+        writeTimeoutMs = writeTimeoutMs
+    )
 }

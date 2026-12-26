@@ -94,7 +94,6 @@ flowchart TB
 │   └── features/              # 8 rebanadas verticales autónomas (axum 0.8)
 ├── .agents/skills/            # 4 Skills Antigravity reutilizables y sanitizadas (Roku, Fire TV, LG webOS, Android TV)
 ├── android/                   # App Android 100% Nativa Autónoma (Kotlin + Jetpack Compose + Material 3, API 31–35)
-│   └── releases/              # APK precompilado listo para instalar (MultiTV-Remote-v1.0.apk)
 └── www/                       # Frontend Vanilla ES2022 Modules + PWA (manifest + sw.js + PNG icons)
 ```
 
@@ -133,22 +132,22 @@ La carpeta [`android/`](android/) contiene una aplicación nativa de Android (**
 ### ¿Cómo funciona?
 - **100% Autónoma (Cero Servidor):** el teléfono se comunica directamente por Wi-Fi local con tus dispositivos sin pasar por la nube ni requerir el servidor Rust/Docker encendido. Funciona en cualquier casa o red Wi-Fi.
 - **Descubrimiento y Despertado LAN:** adquiere `WifiManager.MulticastLock` para descubrimiento **SSDP** (Roku, LG webOS, DIAL Fire TV) y sondeo paralelo de puertos privados **RFC-1918** (`:6466`/`:8008` priorizado antes de `:8009`, `:8060`, `:3001`, `:8080`), además de enviar paquetes **Wake-on-LAN UDP** directamente desde el celular.
-- **Almacenamiento 100% Local:** las TVs vinculadas, llaves de emparejamiento (`client-key`, `clientToken`, certificado mTLS RSA-2048), orden de apps, favoritas y preferencias de Modo Fácil se guardan únicamente en el teléfono (**Jetpack DataStore** + almacenamiento privado de la app).
+- **Almacenamiento 100% Local Cifrado:** las TVs vinculadas, llaves de emparejamiento (`client-key`, `clientToken`, certificado mTLS RSA-2048 cifrado con **AndroidKeyStore AES-256-GCM**), orden de apps, favoritas, temas y preferencias de Modo Fácil se guardan únicamente en el teléfono (**Jetpack DataStore** + almacenamiento privado con `allowBackup="false"`).
 - **Seguridad de Red:** toda conexión local valida estrictamente que la IP destino pertenezca a rangos privados **RFC-1918** (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), sin enviar telemetría a servicios externos.
 
 ### Pantallas y Funciones Nativas
 - **Asistente de Primer Inicio (4 pasos):** bienvenida, escaneo radar Wi-Fi, selección o nombre editable de habitación (`✎`), vinculación guiada según la marca (1 toque en Roku, Aviso/PIN 8 dígitos en LG, PIN 4 dígitos en Fire TV, código hex 6 caracteres en Android TV) y elección de modo inicial.
-- **Control Principal:** selector rápido de TV mediante **Material 3 Bottom Sheet**, temas Dark OLED adaptativos por marca, **intercepción de botones físicos laterales de volumen del teléfono (`onKeyDown`)** con vibración háptica, D-Pad + Trackpad Magic Remote, **Canales de TV (`Canal − / Guía / Canal +`)** y **Teclado Numérico `0–9`**.
+- **Control Principal y Temas / Personalización:** selector rápido de TV mediante **Material 3 Bottom Sheet**, hoja **Tema y Personalización** con **8 temas** (*Auto por marca*, *OLED Puro*, *Cyber Violet*, *Emerald Matrix*, *Crimson Pulse*, *Ocean Cyan*, *Amber Gold* y *Modo Claro / Daylight*), interruptor negro puro OLED, intensidad háptica, escala de botones, modo inicial (D-Pad/Trackpad) e **intercepción configurable de botones físicos laterales de volumen (`onKeyDown`)**, D-Pad + Trackpad Magic Remote, **Canales de TV (`Canal − / Guía / Canal +`)** y **Teclado Numérico `0–9`**.
 - **Apps y Entradas (Launcher 3 columnas):** selector único de **Entrada de Video** (`Bottom Sheet` HDMI / TV en Vivo / AV), buscador en vivo, filtro **★ Favoritas** y modo **`✎ Ordenar`** con intercambio táctil (*Tap-to-Swap*).
 - **Modo Fácil (Diseño de Control Remoto Físico):** chasis táctil esculpido con LED de estado, botón Power SVG, acceso directo **`🔢 123 · Canal`** (Bottom Sheet gigante `0–9`), rueda D-Pad, palancas verticales **VOL** y **CANAL**, y personalizador de accesos rápidos (`2 / 4 / 6 / Todas`).
 - **Voz y Teclado Nativo:** dictado en español con `SpeechRecognizer` nativo de Android + entrada UTF-8.
 - **Widget de Escritorio 4×2 (Jetpack Glance, Android 12+) + Quick Settings Tile:** alterna de TV directo en el widget, enciende/apaga con WoL, ajusta volumen/silencio y abre **Netflix / YouTube / Guía o HDMI 1** sin abrir la app.
 
-### Instalar el APK precompilado
-Descarga e instala [`android/releases/MultiTV-Remote-v1.0.apk`](android/releases/MultiTV-Remote-v1.0.apk) directamente en tu teléfono (Android 12+), o instálalo por USB con `adb`:
+### Instalar el APK firmado (Release v1.1.0 con R8)
+Descarga la versión más reciente del **APK Release firmado y optimizado con R8 (~5.1 MB)** desde **[GitHub Releases (`releases/latest`)](https://github.com/victorB56/roku-tv-web-remote/releases/latest)** directamente en tu teléfono (Android 12+), o instálalo por USB con `adb`:
 
 ```bash
-adb install -r android/releases/MultiTV-Remote-v1.0.apk
+adb install -r MultiTV-Remote-v1.1.0-release.apk
 ```
 
 ### Compilar desde el código fuente
@@ -156,8 +155,8 @@ Requiere **JDK 17** y **Android SDK API 35**:
 
 ```bash
 cd android
-./gradlew testDebugUnitTest assembleDebug
-# APK generado en: android/app/build/outputs/apk/debug/app-debug.apk
+./gradlew testDebugUnitTest assembleRelease
+# APK Release firmado generado en: android/app/build/outputs/apk/release/app-release.apk
 ```
 
 ---

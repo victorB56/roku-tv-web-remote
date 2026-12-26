@@ -11,7 +11,9 @@ import com.multitv.remote.protocols.PairingResult
 import com.multitv.remote.protocols.TvDriver
 import com.multitv.remote.protocols.WolSender
 import com.multitv.remote.protocols.createLanOkHttpClient
+import com.multitv.remote.protocols.isAllowedDeviceIconUrl
 import com.multitv.remote.protocols.requirePrivateLanIp
+import com.multitv.remote.protocols.requireSafePathSegment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -22,12 +24,12 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
-import java.net.URLEncoder
 
 class FireTvLightningDriver(
     private val wolSender: WolSender
@@ -231,10 +233,12 @@ class FireTvLightningDriver(
                             ?: obj["label"]?.jsonPrimitive?.contentOrNull
                             ?: pkg
                         // Fire OS 7 trap: check tvIconArt FIRST, then iconArt / icon
-                        val rawIcon = obj["tvIconArt"]?.jsonPrimitive?.contentOrNull
-                            ?: obj["iconArt"]?.jsonPrimitive?.contentOrNull
-                            ?: obj["icon"]?.jsonPrimitive?.contentOrNull
-                        val iconUrl = rawIcon?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+                        val rawIcon = obj["tvIconArt"]?.jsonPrimitive?.contentOrNull?.trim()
+                            ?: obj["iconArt"]?.jsonPrimitive?.contentOrNull?.trim()
+                            ?: obj["icon"]?.jsonPrimitive?.contentOrNull?.trim()
+                        val iconUrl = rawIcon?.takeIf {
+                            isAllowedDeviceIconUrl(it, ip, allowAmazonCdn = true)
+                        }
 
                         TvApp(
                             id = pkg,
@@ -253,8 +257,16 @@ class FireTvLightningDriver(
             runCatching {
                 val ip = requirePrivateLanIp(device.ip)
                 val token = requireClientToken(device)
-                val encodedPkg = URLEncoder.encode(appId, "UTF-8")
-                executeEmptyPost("https://$ip:8080/v1/FireTV/app/$encodedPkg", token)
+                val safePkg = requireSafePathSegment(appId, "packageName")
+                val url = HttpUrl.Builder()
+                    .scheme("https")
+                    .host(ip)
+                    .port(8080)
+                    .addPathSegments("v1/FireTV/app")
+                    .addPathSegment(safePkg)
+                    .build()
+                    .toString()
+                executeEmptyPost(url, token)
             }
         }
 
