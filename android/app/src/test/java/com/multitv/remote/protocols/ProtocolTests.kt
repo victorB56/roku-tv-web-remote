@@ -13,6 +13,7 @@ import com.multitv.remote.data.model.TvBrand
 import com.multitv.remote.data.model.TvDevice
 import com.multitv.remote.data.model.TvLiveState
 import com.multitv.remote.protocols.androidtv.AndroidTvProto
+import com.multitv.remote.protocols.roku.RokuEcpDriver
 import com.multitv.remote.protocols.webos.WebOsSsapDriver
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
@@ -234,9 +235,46 @@ class ProtocolTests {
 
         assertTrue(HomeScreenGuard.shouldBlock(rokuDevice, TvLiveState(activeApp = "Roku"), nightMacro))
         assertTrue(HomeScreenGuard.shouldBlock(rokuDevice, TvLiveState(activeApp = "Roku Home"), nightMacro))
+        assertTrue(HomeScreenGuard.shouldBlock(rokuDevice, TvLiveState(activeApp = null, activeInput = null), nightMacro))
         assertFalse(HomeScreenGuard.shouldBlock(rokuDevice, TvLiveState(activeApp = "Netflix"), nightMacro))
+        // HDMI / TV inputs (type="tvin") must NEVER be blocked as Roku Home
+        assertFalse(HomeScreenGuard.shouldBlock(rokuDevice, TvLiveState(activeApp = null, activeInput = "HDMI 2"), nightMacro))
+        assertFalse(
+            HomeScreenGuard.shouldBlock(
+                rokuDevice,
+                TvLiveState(activeApp = null, activeInput = "Amazon Fire T", isHomeScreen = false),
+                nightMacro
+            )
+        )
         assertFalse(HomeScreenGuard.shouldBlock(rokuDevice, TvLiveState(activeApp = "Roku"), muteMacro))
         assertFalse(HomeScreenGuard.shouldBlock(lgDevice, TvLiveState(activeApp = "Roku"), nightMacro))
+    }
+
+    @Test
+    fun rokuActiveAppXml_allowsHdmiInputAndBlocksRokuHome() {
+        val hdmiXml = """
+            <?xml version="1.0" encoding="UTF-8" ?>
+            <active-app>
+                <app id="tvinput.hdmi2" type="tvin" version="1.0.0" ui-location="tvinput.hdmi2">Amazon Fire T</app>
+            </active-app>
+        """.trimIndent()
+        val parsedHdmi = RokuEcpDriver.parseRokuActiveAppXml(hdmiXml)
+        assertFalse(parsedHdmi.isHomeScreen)
+        assertEquals("Amazon Fire T", parsedHdmi.activeInput)
+        assertEquals(null, parsedHdmi.activeApp)
+
+        val homeLegacyXml = "<active-app><app>Roku</app></active-app>"
+        assertTrue(RokuEcpDriver.parseRokuActiveAppXml(homeLegacyXml).isHomeScreen)
+
+        val homeOs16Xml = """<active-app><app id="562859" type="home" ui-location="home">Roku Dynamic Menu</app></active-app>"""
+        assertTrue(RokuEcpDriver.parseRokuActiveAppXml(homeOs16Xml).isHomeScreen)
+
+        val netflixXml = """<active-app><app id="12" type="appl">Netflix</app></active-app>"""
+        val parsedNetflix = RokuEcpDriver.parseRokuActiveAppXml(netflixXml)
+        assertFalse(parsedNetflix.isHomeScreen)
+        assertEquals("Netflix", parsedNetflix.activeApp)
+
+        assertTrue(RokuEcpDriver.parseRokuActiveAppXml(null).isHomeScreen)
     }
 
     @Test

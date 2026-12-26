@@ -159,7 +159,8 @@ data class TvLiveState(
     val volumeMax: Int = 100,
     val muted: Boolean = false,
     val activeApp: String? = null,
-    val activeInput: String? = null
+    val activeInput: String? = null,
+    val isHomeScreen: Boolean? = null
 )
 
 @Serializable
@@ -388,6 +389,10 @@ object HomeScreenGuard {
     }
 
     fun shouldBlock(device: TvDevice, liveState: TvLiveState, macro: MacroDefinition): Boolean {
-        return device.brand == TvBrand.ROKU && macro.usesInfoKey() && isRokuHome(liveState.activeApp)
+        if (device.brand != TvBrand.ROKU || !macro.usesInfoKey()) return false
+        liveState.isHomeScreen?.let { return it }
+        // Active HDMI / TV input (type="tvin") is never Roku Home.
+        if (!liveState.activeInput.isNullOrBlank()) return false
+        return isRokuHome(liveState.activeApp)
     }
 }

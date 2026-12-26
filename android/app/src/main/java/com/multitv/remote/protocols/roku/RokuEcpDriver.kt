@@ -229,14 +229,7 @@ class RokuEcpDriver(
 
                 val audio = fetchAudioState(ip)
                 val activeXml = runCatching { httpGet("http://$ip:8060/query/active-app") }.getOrNull()
-                val activeMatch = activeXml?.let {
-                    Regex("<app([^>]*)>(.*?)</app>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-                        .find(it)
-                }
-                val attrs = activeMatch?.groupValues?.get(1).orEmpty()
-                val activeName = activeMatch?.groupValues?.get(2)?.let { normalizeLabel(it) }
-                val activeType = Regex("type=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1).orEmpty()
-                val isInput = activeType.equals("tvin", ignoreCase = true)
+                val parsedActive = parseRokuActiveAppXml(activeXml)
 
                 TvLiveState(
                     online = true,
@@ -244,8 +237,9 @@ class RokuEcpDriver(
                     volume = audio?.volume,
                     volumeMax = 100,
                     muted = audio?.muted ?: false,
-                    activeApp = if (!isInput) activeName else null,
-                    activeInput = if (isInput) activeName else null
+                    activeApp = parsedActive.activeApp,
+                    activeInput = parsedActive.activeInput,
+                    isHomeScreen = parsedActive.isHomeScreen
                 )
             }
         }
@@ -393,15 +387,7 @@ class RokuEcpDriver(
         return sb.toString()
     }
 
-    private fun normalizeLabel(raw: String): String =
-        raw.replace('\u00A0', ' ')
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+    private fun normalizeLabel(raw: String): String = normalizeRokuLabel(raw)
 
     private fun extractXmlTag(xml: String, tag: String): String? =
         Regex("<$tag[^>]*>(.*?)</$tag>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
@@ -418,6 +404,59 @@ class RokuEcpDriver(
             "max" in lower || "hbo" in lower -> "#5822B4"
             "vix" in lower -> "#FF5A00"
             else -> "#3B1D5E"
+        }
+    }
+
+    internal data class ParsedRokuActiveApp(
+        val activeApp: String?,
+        val activeInput: String?,
+        val isHomeScreen: Boolean
+    )
+
+    companion object {
+        private fun normalizeRokuLabel(raw: String): String =
+            raw.replace('\u00A0', ' ')
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+
+        internal fun parseRokuActiveAppXml(xml: String?): ParsedRokuActiveApp {
+            if (xml.isNullOrBlank()) {
+                return ParsedRokuActiveApp(activeApp = null, activeInput = null, isHomeScreen = true)
+            }
+            val activeMatch = Regex(
+                "<app([^>]*)>(.*?)</app>",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+            ).find(xml)
+                ?: return ParsedRokuActiveApp(activeApp = null, activeInput = null, isHomeScreen = true)
+
+            val attrs = activeMatch.groupValues[1]
+            val activeName = normalizeRokuLabel(activeMatch.groupValues[2])
+            val activeId = Regex("id=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
+                .find(attrs)?.groupValues?.get(1)?.trim().orEmpty()
+            val activeType = Regex("type=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
+                .find(attrs)?.groupValues?.get(1)?.trim().orEmpty()
+            val uiLocation = Regex("ui-location=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
+                .find(attrs)?.groupValues?.get(1)?.trim().orEmpty()
+
+            val isInput = activeType.equals("tvin", ignoreCase = true) ||
+                activeId.startsWith("tvinput.", ignoreCase = true)
+            val isHome = activeId.isBlank() ||
+                activeType.equals("home", ignoreCase = true) ||
+                uiLocation.equals("home", ignoreCase = true) ||
+                activeName.equals("Roku", ignoreCase = true) ||
+                activeName.equals("Roku Home", ignoreCase = true) ||
+                activeName.equals("Roku Dynamic Menu", ignoreCase = true)
+
+            return ParsedRokuActiveApp(
+                activeApp = if (!isInput) activeName.ifBlank { null } else null,
+                activeInput = if (isInput) activeName.ifBlank { activeId } else null,
+                isHomeScreen = isHome
+            )
         }
     }
 }

@@ -208,7 +208,7 @@ fun MacrosScreen(
                                 onStartSleepTimer(mins)
                             },
                             shape = RoundedCornerShape(14.dp),
-                            color = if (isSelected) palette.accent else Color.Black.copy(alpha = 0.65f),
+                            color = if (isSelected) palette.accent else palette.controlSurface,
                             border = BorderStroke(
                                 1.dp,
                                 if (isSelected) palette.accentBright else Color.White.copy(alpha = 0.12f)
@@ -483,7 +483,7 @@ private fun MacroRowCard(
     Surface(
         onClick = { if (!isRunning) onEdit() },
         shape = RoundedCornerShape(16.dp),
-        color = Color.Black.copy(alpha = 0.65f),
+        color = palette.controlSurface,
         border = BorderStroke(
             1.dp,
             if (isRunning) palette.accentBright else Color.White.copy(alpha = 0.1f)
@@ -668,7 +668,7 @@ private fun MacroEditorDialog(
                             modifier = Modifier
                                 .size(36.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(if (active) palette.accentDim else Color.Black.copy(alpha = 0.5f))
+                                .background(if (active) palette.accentDim else palette.controlSurface)
                                 .clickable { selectedIcon = emoji },
                             contentAlignment = Alignment.Center
                         ) {
@@ -692,7 +692,7 @@ private fun MacroEditorDialog(
                         Surface(
                             onClick = { if (selectedKeys.size < 20) selectedKeys.add(key) },
                             shape = RoundedCornerShape(10.dp),
-                            color = Color.Black.copy(alpha = 0.65f),
+                            color = palette.controlSurface,
                             border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
                         ) {
                             Text(
@@ -709,7 +709,7 @@ private fun MacroEditorDialog(
                 if (selectedKeys.isNotEmpty()) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = Color.Black.copy(alpha = 0.7f),
+                        color = palette.controlSurface,
                         border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.5f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -753,7 +753,7 @@ private fun MacroEditorDialog(
                         Surface(
                             onClick = { delayMs = ms },
                             shape = RoundedCornerShape(8.dp),
-                            color = if (active) palette.accent else Color.Black.copy(alpha = 0.5f)
+                            color = if (active) palette.accent else palette.controlSurface
                         ) {
                             Text(
                                 text = "${ms}ms",

@@ -377,7 +377,7 @@ fun DiagnosticsScreen(
                 if (incidents.isEmpty()) {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = Color.Black.copy(alpha = 0.55f),
+                        color = palette.controlSurface,
                         border = BorderStroke(1.dp, StatusGreen.copy(alpha = 0.28f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -429,9 +429,10 @@ private fun MetricTile(
     mono: Boolean,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalBrandPalette.current
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = Color.Black.copy(alpha = 0.6f),
+        color = palette.controlSurface,
         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
         modifier = modifier
     ) {
@@ -460,6 +461,7 @@ private fun MetricTile(
 
 @Composable
 private fun IncidentCard(incident: DiagnosticIncident) {
+    val palette = LocalBrandPalette.current
     val timeText = remember(incident.timestampMs) {
         SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(incident.timestampMs))
     }
@@ -471,7 +473,7 @@ private fun IncidentCard(incident: DiagnosticIncident) {
 
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = Color.Black.copy(alpha = 0.65f),
+        color = palette.controlSurface,
         border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.35f)),
         modifier = Modifier.fillMaxWidth()
     ) {

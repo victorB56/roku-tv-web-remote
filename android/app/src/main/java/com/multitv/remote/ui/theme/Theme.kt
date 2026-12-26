@@ -17,10 +17,20 @@ import com.multitv.remote.data.model.AppearanceSettings
 import com.multitv.remote.data.model.TvBrand
 
 val OledBlack = Color(0xFF000000)
-val TextPrimary = Color(0xFFF4F4F8)
-val TextSecondary = Color(0xFFA1A1AA)
-val TextMuted = Color(0xFF71717A)
-val SheetSurface = Color(0xFF171822)
+private val DarkTextPrimary = Color(0xFFF4F4F8)
+private val DarkTextSecondary = Color(0xFFA1A1AA)
+private val DarkTextMuted = Color(0xFF71717A)
+private val DarkSheetSurface = Color(0xFF171822)
+
+val TextPrimary: Color
+    @Composable get() = LocalBrandPalette.current.textPrimary
+val TextSecondary: Color
+    @Composable get() = LocalBrandPalette.current.textSecondary
+val TextMuted: Color
+    @Composable get() = LocalBrandPalette.current.textMuted
+val SheetSurface: Color
+    @Composable get() = LocalBrandPalette.current.sheetSurface
+
 val StatusGreen = Color(0xFF34D399)
 val StatusAmber = Color(0xFFFBBF24)
 val PowerRed = Color(0xFFDC2626)
@@ -35,10 +45,10 @@ data class BrandPalette(
     val card: Color,
     val border: Color,
     val background: Color = OledBlack,
-    val textPrimary: Color = TextPrimary,
-    val textSecondary: Color = TextSecondary,
-    val textMuted: Color = TextMuted,
-    val sheetSurface: Color = SheetSurface,
+    val textPrimary: Color = DarkTextPrimary,
+    val textSecondary: Color = DarkTextSecondary,
+    val textMuted: Color = DarkTextMuted,
+    val sheetSurface: Color = DarkSheetSurface,
     val onAccent: Color = Color.White,
     val controlSurface: Color = Color(0xFF14151E),
     val isLight: Boolean = false
