@@ -206,6 +206,9 @@ private fun MultiTvAppRoot(viewModel: MultiTvViewModel) {
                                 onCreateMacro = { name, icon, keys, delayMs, brandOnly ->
                                     viewModel.saveCustomMacro(name, icon, keys, delayMs, brandOnly)
                                 },
+                                onUpdateMacro = { existing, name, icon, keys, delayMs, brandOnly ->
+                                    viewModel.saveCustomMacro(name, icon, keys, delayMs, brandOnly, existingId = existing.id)
+                                },
                                 onDeleteMacro = { id -> viewModel.deleteMacro(id) },
                                 onResetBuiltIns = { viewModel.resetBuiltInMacros() },
                                 onStartSleepTimer = { mins -> viewModel.startSleepTimer(mins) },

@@ -777,24 +777,32 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun saveCustomMacro(name: String, icon: String, keys: List<RemoteKey>, delayMs: Long, brandOnly: Boolean) {
+    fun saveCustomMacro(
+        name: String,
+        icon: String,
+        keys: List<RemoteKey>,
+        delayMs: Long,
+        brandOnly: Boolean,
+        existingId: String? = null
+    ) {
         val cleanName = name.trim().ifBlank { "Nueva Macro" }
         if (keys.isEmpty()) {
             showToast("Agrega al menos 1 tecla a la macro")
             return
         }
-        val brand = if (brandOnly) _uiState.value.activeDevice?.brand else null
+        val existing = existingId?.let { id -> _uiState.value.preferences.macros.firstOrNull { it.id == id } }
+        val brand = if (brandOnly) (existing?.brandFilter ?: _uiState.value.activeDevice?.brand) else null
         val macro = MacroDefinition(
-            id = "custom-${UUID.randomUUID()}",
+            id = existing?.id ?: existingId ?: "custom-${UUID.randomUUID()}",
             name = cleanName,
             icon = icon.ifBlank { "⚡" },
             brandFilter = brand,
             steps = keys.map { MacroStep(it, delayMs.coerceIn(150L, 3000L)) },
-            isBuiltIn = false
+            isBuiltIn = existing?.isBuiltIn ?: false
         )
         viewModelScope.launch {
             deviceStore.upsertMacro(macro)
-            showToast("✓ Macro '$cleanName' creada")
+            showToast(if (existing != null) "✓ Macro '$cleanName' actualizada" else "✓ Macro '$cleanName' creada")
         }
     }
 

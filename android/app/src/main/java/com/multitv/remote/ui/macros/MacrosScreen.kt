@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Restore
@@ -92,6 +93,7 @@ fun MacrosScreen(
     onAbortMacro: () -> Unit,
     onStartRecording: () -> Unit,
     onCreateMacro: (name: String, icon: String, keys: List<RemoteKey>, delayMs: Long, brandOnly: Boolean) -> Unit,
+    onUpdateMacro: (existing: MacroDefinition, name: String, icon: String, keys: List<RemoteKey>, delayMs: Long, brandOnly: Boolean) -> Unit = { _, _, _, _, _, _ -> },
     onDeleteMacro: (String) -> Unit,
     onResetBuiltIns: () -> Unit,
     onStartSleepTimer: (Int) -> Unit,
@@ -100,6 +102,7 @@ fun MacrosScreen(
     val palette = LocalBrandPalette.current
     val haptic = LocalHapticFeedback.current
     var showNewDialog by remember { mutableStateOf(false) }
+    var macroBeingEdited by remember { mutableStateOf<MacroDefinition?>(null) }
     var macroPendingDelete by remember { mutableStateOf<MacroDefinition?>(null) }
 
     val filteredMacros = remember(macros, device?.brand) {
@@ -395,6 +398,10 @@ fun MacrosScreen(
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     if (isRunning) onAbortMacro() else onRunMacro(macro)
                                 },
+                                onEdit = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    macroBeingEdited = macro
+                                },
                                 onDelete = { macroPendingDelete = macro }
                             )
                         }
@@ -407,12 +414,25 @@ fun MacrosScreen(
     }
 
     if (showNewDialog) {
-        NewMacroDialog(
+        MacroEditorDialog(
+            initialMacro = null,
             activeBrand = device?.brand,
             onDismiss = { showNewDialog = false },
             onSave = { name, icon, keys, delayMs, brandOnly ->
                 onCreateMacro(name, icon, keys, delayMs, brandOnly)
                 showNewDialog = false
+            }
+        )
+    }
+
+    macroBeingEdited?.let { target ->
+        MacroEditorDialog(
+            initialMacro = target,
+            activeBrand = device?.brand,
+            onDismiss = { macroBeingEdited = null },
+            onSave = { name, icon, keys, delayMs, brandOnly ->
+                onUpdateMacro(target, name, icon, keys, delayMs, brandOnly)
+                macroBeingEdited = null
             }
         )
     }
@@ -456,10 +476,12 @@ private fun MacroRowCard(
     isRunning: Boolean,
     progressText: String?,
     onPlayOrStop: () -> Unit,
+    onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
     val palette = LocalBrandPalette.current
     Surface(
+        onClick = { if (!isRunning) onEdit() },
         shape = RoundedCornerShape(16.dp),
         color = Color.Black.copy(alpha = 0.65f),
         border = BorderStroke(
@@ -473,7 +495,7 @@ private fun MacroRowCard(
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Box(
                 modifier = Modifier
@@ -509,14 +531,27 @@ private fun MacroRowCard(
             }
 
             IconButton(
+                onClick = onEdit,
+                enabled = !isRunning,
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Edit,
+                    contentDescription = "Editar macro",
+                    tint = palette.accentBright,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+
+            IconButton(
                 onClick = onDelete,
-                modifier = Modifier.size(34.dp)
+                modifier = Modifier.size(32.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.DeleteOutline,
                     contentDescription = "Eliminar macro",
                     tint = TextMuted,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(17.dp)
                 )
             }
 
@@ -541,17 +576,29 @@ private fun MacroRowCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun NewMacroDialog(
+private fun MacroEditorDialog(
+    initialMacro: MacroDefinition?,
     activeBrand: TvBrand?,
     onDismiss: () -> Unit,
     onSave: (name: String, icon: String, keys: List<RemoteKey>, delayMs: Long, brandOnly: Boolean) -> Unit
 ) {
     val palette = LocalBrandPalette.current
-    var name by remember { mutableStateOf("") }
-    var selectedIcon by remember { mutableStateOf("⚡") }
-    var delayMs by remember { mutableLongStateOf(350L) }
-    var brandOnly by remember { mutableStateOf(activeBrand != null) }
-    val selectedKeys = remember { mutableStateListOf<RemoteKey>() }
+    val isEditing = initialMacro != null
+    var name by remember(initialMacro?.id) { mutableStateOf(initialMacro?.name.orEmpty()) }
+    var selectedIcon by remember(initialMacro?.id) { mutableStateOf(initialMacro?.icon?.ifBlank { "⚡" } ?: "⚡") }
+    val initialDelay = initialMacro?.steps?.firstOrNull()?.delayMs ?: 350L
+    val delayPresets = listOf(250L, 350L, 600L, 1000L)
+    var delayMs by remember(initialMacro?.id) {
+        mutableLongStateOf(delayPresets.minByOrNull { kotlin.math.abs(it - initialDelay) } ?: 350L)
+    }
+    var brandOnly by remember(initialMacro?.id) {
+        mutableStateOf(if (initialMacro != null) initialMacro.brandFilter != null else activeBrand != null)
+    }
+    val selectedKeys = remember(initialMacro?.id) {
+        mutableStateListOf<RemoteKey>().apply {
+            initialMacro?.steps?.forEach { add(it.key) }
+        }
+    }
 
     val icons = listOf("⚡", "🌙", "☀️", "🎬", "🎮", "🔇", "📺", "⚽")
     val availableKeys = listOf(
@@ -568,6 +615,8 @@ private fun NewMacroDialog(
         RemoteKey.MUTE,
         RemoteKey.VOL_UP,
         RemoteKey.VOL_DOWN,
+        RemoteKey.CH_UP,
+        RemoteKey.CH_DOWN,
         RemoteKey.GUIDE,
         RemoteKey.SCREEN_OFF,
         RemoteKey.POWER_OFF
@@ -577,7 +626,12 @@ private fun NewMacroDialog(
         onDismissRequest = onDismiss,
         containerColor = SheetSurface,
         title = {
-            Text("Nueva Macro", color = TextPrimary, fontWeight = FontWeight.Black, fontSize = 18.sp)
+            Text(
+                text = if (isEditing) "Editar Macro" else "Nueva Macro",
+                color = TextPrimary,
+                fontWeight = FontWeight.Black,
+                fontSize = 18.sp
+            )
         },
         text = {
             Column(
@@ -671,11 +725,19 @@ private fun NewMacroDialog(
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.weight(1f)
                             )
-                            TextButton(
-                                onClick = { selectedKeys.removeAt(selectedKeys.lastIndex) },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
-                            ) {
-                                Text("Quitar", color = Color(0xFFFCA5A5), fontSize = 11.sp)
+                            Row {
+                                TextButton(
+                                    onClick = { selectedKeys.removeAt(selectedKeys.lastIndex) },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Quitar", color = Color(0xFFFCA5A5), fontSize = 11.sp)
+                                }
+                                TextButton(
+                                    onClick = { selectedKeys.clear() },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Vaciar", color = TextSecondary, fontSize = 11.sp)
+                                }
                             }
                         }
                     }
@@ -686,7 +748,7 @@ private fun NewMacroDialog(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text("Pausa:", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    listOf(250L, 350L, 600L).forEach { ms ->
+                    delayPresets.forEach { ms ->
                         val active = delayMs == ms
                         Surface(
                             onClick = { delayMs = ms },
@@ -731,7 +793,7 @@ private fun NewMacroDialog(
                 enabled = selectedKeys.isNotEmpty(),
                 colors = ButtonDefaults.buttonColors(containerColor = palette.accent)
             ) {
-                Text("Guardar", color = Color.White, fontWeight = FontWeight.ExtraBold)
+                Text(if (isEditing) "Guardar cambios" else "Guardar", color = Color.White, fontWeight = FontWeight.ExtraBold)
             }
         },
         dismissButton = {
