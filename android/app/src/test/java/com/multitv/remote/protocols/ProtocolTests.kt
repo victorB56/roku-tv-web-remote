@@ -2,6 +2,7 @@ package com.multitv.remote.protocols
 
 import com.multitv.remote.data.RcaRecorder
 import com.multitv.remote.data.model.DefaultMacros
+import com.multitv.remote.data.model.DiscoveredTv
 import com.multitv.remote.data.model.HomeScreenGuard
 import com.multitv.remote.data.model.RemoteKey
 import com.multitv.remote.data.model.TvBrand
@@ -245,5 +246,82 @@ class ProtocolTests {
 
         recorder.clear()
         assertTrue(recorder.incidents.value.isEmpty())
+    }
+
+    @Test
+    fun filterAlreadyAddedTvs_excludesMatchingIpAndMacAndKeepsNewTvs() {
+        val saved = listOf(
+            TvDevice(
+                id = "saved-1",
+                room = "Sala",
+                name = "Roku Sala",
+                brand = TvBrand.ROKU,
+                ip = "192.168.10.11",
+                mac = "aa:bb:cc:dd:ee:01"
+            ),
+            TvDevice(
+                id = "saved-2",
+                room = "Recámara",
+                name = "LG Recámara",
+                brand = TvBrand.LG_WEBOS,
+                ip = "192.168.10.12",
+                mac = "11-22-33-44-55-66"
+            ),
+            TvDevice(
+                id = "saved-3",
+                room = "Estudio",
+                name = "Android TV Sin MAC",
+                brand = TvBrand.ANDROID_TV,
+                ip = "192.168.10.13",
+                mac = ""
+            )
+        )
+
+        val discovered = listOf(
+            // Duplicate by normalized IP (with surrounding whitespace)
+            DiscoveredTv(
+                brand = TvBrand.ROKU,
+                ip = " 192.168.10.11 ",
+                mac = "",
+                name = "Roku Sala"
+            ),
+            // Duplicate by MAC (different IP after DHCP lease change, different case & separator)
+            DiscoveredTv(
+                brand = TvBrand.LG_WEBOS,
+                ip = "192.168.10.99",
+                mac = "11:22:33:44:55:66",
+                name = "LG Recámara"
+            ),
+            // Duplicate by MAC case-insensitively with hyphen separator
+            DiscoveredTv(
+                brand = TvBrand.ROKU,
+                ip = "192.168.10.98",
+                mac = "AA-BB-CC-DD-EE-01",
+                name = "Roku DHCP"
+            ),
+            // Genuinely new TV (blank MAC must not match saved-3's blank MAC)
+            DiscoveredTv(
+                brand = TvBrand.ANDROID_TV,
+                ip = "192.168.10.20",
+                mac = "",
+                name = "Android TV Nueva"
+            ),
+            // Genuinely new TV with distinct IP and MAC
+            DiscoveredTv(
+                brand = TvBrand.FIRE_TV,
+                ip = "192.168.10.21",
+                mac = "FE:DC:BA:98:76:54",
+                name = "Fire TV Cocina"
+            )
+        )
+
+        val filtered = filterAlreadyAddedTvs(discovered, saved)
+        assertEquals(2, filtered.size)
+        assertEquals(listOf("192.168.10.20", "192.168.10.21"), filtered.map { it.ip })
+
+        // Empty saved list keeps all discovered TVs
+        assertEquals(discovered, filterAlreadyAddedTvs(discovered, emptyList()))
+        // Empty discovered list returns empty
+        assertTrue(filterAlreadyAddedTvs(emptyList(), saved).isEmpty())
     }
 }

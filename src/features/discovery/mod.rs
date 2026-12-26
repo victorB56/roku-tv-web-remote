@@ -1636,20 +1636,6 @@ async fn post_setup_scan(
         .filter(|s| !s.is_empty());
 
     let existing_devices = state.registry.read().await.devices.clone();
-    let find_existing_id = |kind: DeviceKind, ip: PrivateIpv4, serial: &str| -> Option<String> {
-        existing_devices
-            .iter()
-            .find(|d| {
-                d.configured
-                    && d.kind == kind
-                    && (d.ip == Some(ip)
-                        || (!serial.is_empty()
-                            && d.serial
-                                .as_deref()
-                                .is_some_and(|s| s.eq_ignore_ascii_case(serial))))
-            })
-            .map(|d| d.id.clone())
-    };
 
     let mut roku_candidates: Vec<PrivateIpv4> = Vec::new();
     let mut push_roku = |ip: PrivateIpv4| {
@@ -1767,8 +1753,13 @@ async fn post_setup_scan(
         if let Ok(info) = state.ecp.get_device_info(ip).await {
             let rtt_ms = started.elapsed().as_millis() as u64;
             let ecp_permissive = info.ecp_setting_mode.is_permissive();
-            let already_configured_id =
-                find_existing_id(DeviceKind::RokuEcp, ip, &info.serial_number);
+            let already_configured_id = find_existing_configured_id(
+                &existing_devices,
+                DeviceKind::RokuEcp,
+                ip,
+                &info.serial_number,
+                info.mac_address.as_deref(),
+            );
             roku_ips.insert(ip);
             devices.push(SetupScannedDevice {
                 kind: DeviceKind::RokuEcp,
@@ -1801,18 +1792,8 @@ async fn post_setup_scan(
             continue;
         }
         let serial = desc.udn.clone().unwrap_or_default();
-        let already_configured_id = find_existing_id(DeviceKind::LgWebOs, desc.ip, &serial);
-        let existing_dev = existing_devices
-            .iter()
-            .find(|d| Some(&d.id) == already_configured_id.as_ref());
-        let existing_cfg = existing_dev.and_then(|d| d.webos_config.as_ref());
-        let requires_pin = !existing_cfg.is_some_and(LgWebOsConfig::has_client_key);
-        let mac = desc
-            .wakeup_mac
-            .clone()
-            .or_else(|| existing_dev.and_then(|d| d.mac.map(|m| m.to_string())));
-        let mac = if mac.is_some() {
-            mac
+        let probed_mac = if desc.wakeup_mac.is_some() {
+            desc.wakeup_mac.clone()
         } else {
             state
                 .lan
@@ -1822,6 +1803,19 @@ async fn post_setup_scan(
                 .flatten()
                 .map(|m| m.to_string())
         };
+        let already_configured_id = find_existing_configured_id(
+            &existing_devices,
+            DeviceKind::LgWebOs,
+            desc.ip,
+            &serial,
+            probed_mac.as_deref(),
+        );
+        let existing_dev = existing_devices
+            .iter()
+            .find(|d| Some(&d.id) == already_configured_id.as_ref());
+        let existing_cfg = existing_dev.and_then(|d| d.webos_config.as_ref());
+        let requires_pin = !existing_cfg.is_some_and(LgWebOsConfig::has_client_key);
+        let mac = probed_mac.or_else(|| existing_dev.and_then(|d| d.mac.map(|m| m.to_string())));
         devices.push(SetupScannedDevice {
             kind: DeviceKind::LgWebOs,
             ip: desc.ip.to_string(),
@@ -1871,24 +1865,28 @@ async fn post_setup_scan(
         if !webos_ips.insert(ip) {
             continue;
         }
-        let already_configured_id = find_existing_id(DeviceKind::LgWebOs, ip, "");
+        let arp_mac = state
+            .lan
+            .arp_lookup_by_ip(ip)
+            .await
+            .ok()
+            .flatten()
+            .map(|m| m.to_string());
+        let already_configured_id = find_existing_configured_id(
+            &existing_devices,
+            DeviceKind::LgWebOs,
+            ip,
+            "",
+            arp_mac.as_deref(),
+        );
         let existing_dev = existing_devices
             .iter()
             .find(|d| Some(&d.id) == already_configured_id.as_ref());
         let existing_cfg = existing_dev.and_then(|d| d.webos_config.as_ref());
         let requires_pin = !existing_cfg.is_some_and(LgWebOsConfig::has_client_key);
-        let mac = existing_dev.and_then(|d| d.mac.map(|m| m.to_string()));
-        let mac = if mac.is_some() {
-            mac
-        } else {
-            state
-                .lan
-                .arp_lookup_by_ip(ip)
-                .await
-                .ok()
-                .flatten()
-                .map(|m| m.to_string())
-        };
+        let mac = existing_dev
+            .and_then(|d| d.mac.map(|m| m.to_string()))
+            .or(arp_mac);
         let redacted_cfg = existing_cfg.map(LgWebOsConfig::redacted_for_summary).or_else(|| {
             Some(LgWebOsConfig {
                 port,
@@ -1941,7 +1939,13 @@ async fn post_setup_scan(
             .ok()
             .flatten()
             .map(|m| m.to_string());
-        let already_configured_id = find_existing_id(DeviceKind::AndroidTv, ip, "");
+        let already_configured_id = find_existing_configured_id(
+            &existing_devices,
+            DeviceKind::AndroidTv,
+            ip,
+            "",
+            mac.as_deref(),
+        );
         let requires_pin = existing_devices
             .iter()
             .find(|d| Some(&d.id) == already_configured_id.as_ref())
@@ -2001,7 +2005,13 @@ async fn post_setup_scan(
             continue;
         }
         let serial = desc.udn.clone().unwrap_or_default();
-        let already_configured_id = find_existing_id(DeviceKind::FireTv, desc.ip, &serial);
+        let already_configured_id = find_existing_configured_id(
+            &existing_devices,
+            DeviceKind::FireTv,
+            desc.ip,
+            &serial,
+            desc.wakeup_mac.as_deref(),
+        );
         let requires_pin = existing_devices
             .iter()
             .find(|d| Some(&d.id) == already_configured_id.as_ref())
@@ -2037,7 +2047,8 @@ async fn post_setup_scan(
         {
             continue;
         }
-        let already_configured_id = find_existing_id(DeviceKind::FireTv, ip, "");
+        let already_configured_id =
+            find_existing_configured_id(&existing_devices, DeviceKind::FireTv, ip, "", None);
         // Port 8009 alone is shared by Chromecast / LG webOS / Android TV boxes;
         // only trust port-scan fallback if :8080 or :5555 is open or already configured.
         if port == 8009 && already_configured_id.is_none() && !adb_open_ips.contains(&ip) {
@@ -2596,14 +2607,150 @@ pub fn format_ecp_mode(mode: &EcpSettingMode) -> String {
     }
 }
 
+fn find_existing_configured_id(
+    existing_devices: &[DeviceRuntimeState],
+    kind: DeviceKind,
+    ip: PrivateIpv4,
+    serial: &str,
+    mac: Option<&str>,
+) -> Option<String> {
+    let parsed_mac = mac
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .and_then(|m| MacAddress::parse(m).ok());
+    existing_devices
+        .iter()
+        .find(|d| {
+            d.configured
+                && d.kind == kind
+                && (d.ip == Some(ip)
+                    || (parsed_mac.is_some() && d.mac == parsed_mac)
+                    || (!serial.is_empty()
+                        && d.serial
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(serial))))
+        })
+        .map(|d| d.id.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_device(
+        id: &str,
+        kind: DeviceKind,
+        ip: &str,
+        mac: Option<&str>,
+        serial: Option<&str>,
+        configured: bool,
+    ) -> DeviceRuntimeState {
+        DeviceRuntimeState {
+            id: id.to_string(),
+            kind,
+            ip: Some(PrivateIpv4::parse(ip).unwrap()),
+            mac: mac.map(|m| MacAddress::parse(m).unwrap()),
+            serial: serial.map(str::to_string),
+            friendly_name: Some("Test TV".to_string()),
+            model_name: None,
+            room: Some("Sala".to_string()),
+            configured,
+            firetv_config: None,
+            webos_config: None,
+            androidtv_config: None,
+            favorites: Vec::new(),
+            hidden_apps: Vec::new(),
+            app_order: Vec::new(),
+            device_info: None,
+            firetv_status: None,
+            firetv_adb_state: None,
+            active_app: None,
+            audio: None,
+            power_mode: PowerMode::PowerOn,
+            discovery_method: DiscoveryMethod::ManualSetup,
+            online: true,
+            last_rtt_ms: None,
+            last_seen_at: None,
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
 
     #[test]
     fn qr_svg_contains_valid_svg_markup() {
         let svg_out = render_qr_svg("http://192.168.1.50:8090");
         assert!(svg_out.contains("<svg"));
         assert!(svg_out.contains("</svg>"));
+    }
+
+    #[test]
+    fn find_existing_configured_id_matches_ip_and_mac_case_insensitively() {
+        let devices = vec![
+            sample_device(
+                "roku-sala",
+                DeviceKind::RokuEcp,
+                "192.168.1.100",
+                Some("aa:bb:cc:dd:ee:01"),
+                Some("SER-1"),
+                true,
+            ),
+            sample_device(
+                "roku-unconfigured",
+                DeviceKind::RokuEcp,
+                "192.168.1.101",
+                Some("aa:bb:cc:dd:ee:02"),
+                None,
+                false,
+            ),
+        ];
+
+        // Exact IP match
+        assert_eq!(
+            find_existing_configured_id(
+                &devices,
+                DeviceKind::RokuEcp,
+                PrivateIpv4::parse("192.168.1.100").unwrap(),
+                "",
+                None,
+            )
+            .as_deref(),
+            Some("roku-sala")
+        );
+
+        // Case-insensitive MAC match even if IP changed via DHCP
+        assert_eq!(
+            find_existing_configured_id(
+                &devices,
+                DeviceKind::RokuEcp,
+                PrivateIpv4::parse("192.168.1.150").unwrap(),
+                "",
+                Some("AA:BB:CC:DD:EE:01"),
+            )
+            .as_deref(),
+            Some("roku-sala")
+        );
+
+        // Empty MAC must not match
+        assert_eq!(
+            find_existing_configured_id(
+                &devices,
+                DeviceKind::RokuEcp,
+                PrivateIpv4::parse("192.168.1.150").unwrap(),
+                "",
+                Some(""),
+            ),
+            None
+        );
+
+        // Unconfigured placeholder must not be treated as already saved
+        assert_eq!(
+            find_existing_configured_id(
+                &devices,
+                DeviceKind::RokuEcp,
+                PrivateIpv4::parse("192.168.1.101").unwrap(),
+                "",
+                Some("aa:bb:cc:dd:ee:02"),
+            ),
+            None
+        );
     }
 }

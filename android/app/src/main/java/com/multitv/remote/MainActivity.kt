@@ -144,6 +144,8 @@ private fun MultiTvAppRoot(viewModel: MultiTvViewModel) {
             if (state.showSetupWizard || (state.loadedPreferences && activeDevice == null)) {
                 SetupWizardScreen(
                     discoveredTvs = state.discoveredTvs,
+                    allDiscoveredTvs = state.allDiscoveredTvs,
+                    hiddenSavedTvCount = state.hiddenSavedTvCount,
                     isScanning = state.isScanning,
                     pairingState = state.pairingState,
                     canClose = state.preferences.devices.isNotEmpty(),

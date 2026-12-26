@@ -650,8 +650,15 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
     }
 
     const existingList = store.getState().devices || [];
+    const newDevices = filterNewDiscoveredDevices(devices, existingList);
+    if (newDevices.length === 0) {
+      devicesList.innerHTML =
+        '<p class="empty-state">Todas las TVs encontradas ya están agregadas. Si tu TV nueva no aparece, enciéndela o usa <strong>Ingresar IP manualmente</strong> abajo.</p>';
+      return;
+    }
+
     devicesList.replaceChildren();
-    for (const dev of devices) {
+    for (const dev of newDevices) {
       const kind = normalizeKind(dev.kind);
       const isWebOs = kind === 'lg_webos';
       const isFireTv = kind === 'fire_tv';
@@ -984,6 +991,36 @@ export function initSetupFeature({ transport, store, onRcaError, onSaved }) {
   };
 
   return { openSetup, checkFirstRun };
+}
+
+function normalizeIp(ip) {
+  return typeof ip === 'string' ? ip.trim().toLowerCase() : '';
+}
+
+function normalizeMac(mac) {
+  return typeof mac === 'string' ? mac.trim().replaceAll('-', ':').toLowerCase() : '';
+}
+
+/**
+ * Filters out already-saved/configured TVs from a LAN discovery scan
+ * by matching `already_configured_id`, IP, or non-empty MAC address (case-insensitively).
+ */
+export function filterNewDiscoveredDevices(scannedDevices, savedDevices) {
+  const saved = (Array.isArray(savedDevices) ? savedDevices : []).filter(
+    (d) => d && d.configured !== false
+  );
+  const savedIps = new Set(saved.map((d) => normalizeIp(d.ip)).filter(Boolean));
+  const savedMacs = new Set(saved.map((d) => normalizeMac(d.mac)).filter(Boolean));
+
+  return (Array.isArray(scannedDevices) ? scannedDevices : []).filter((dev) => {
+    if (!dev) return false;
+    if (dev.already_configured_id) return false;
+    const ip = normalizeIp(dev.ip);
+    if (ip && savedIps.has(ip)) return false;
+    const mac = normalizeMac(dev.mac);
+    if (mac && savedMacs.has(mac)) return false;
+    return true;
+  });
 }
 
 function escapeHtml(str) {

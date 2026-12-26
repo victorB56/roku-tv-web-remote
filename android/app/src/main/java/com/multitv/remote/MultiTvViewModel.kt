@@ -22,6 +22,7 @@ import com.multitv.remote.data.model.VideoInput
 import com.multitv.remote.protocols.PairingMode
 import com.multitv.remote.protocols.PairingResult
 import com.multitv.remote.protocols.TvDriverRegistry
+import com.multitv.remote.protocols.filterAlreadyAddedTvs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -66,6 +67,8 @@ data class MultiTvUiState(
     val isLoadingApps: Boolean = false,
     val toastMessage: String? = null,
     val discoveredTvs: List<DiscoveredTv> = emptyList(),
+    val allDiscoveredTvs: List<DiscoveredTv> = emptyList(),
+    val hiddenSavedTvCount: Int = 0,
     val isScanning: Boolean = false,
     val pairingState: PairingUiState = PairingUiState.Idle,
     val dialBuffer: String = "",
@@ -501,22 +504,35 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun scanNetwork(manualIp: String? = null) {
+        val trimmedManualIp = manualIp?.trim()?.ifBlank { null }
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isScanning = true) }
             val results = runCatching {
-                registry.discoveryManager.discoverAll(manualIp?.trim()?.ifBlank { null })
+                registry.discoveryManager.discoverAll(trimmedManualIp)
             }.getOrDefault(emptyList())
 
             _uiState.update { current ->
-                val merged = if (!manualIp.isNullOrBlank()) {
-                    (results + current.discoveredTvs).distinctBy { "${it.brand}:${it.ip}" }
+                if (trimmedManualIp != null) {
+                    // Explicit manual IP probe: never hide it so manual re-pairing always works.
+                    val mergedVisible = (results + current.discoveredTvs)
+                        .distinctBy { "${it.brand}:${it.ip.trim()}" }
+                    val mergedAll = (results + current.allDiscoveredTvs)
+                        .distinctBy { "${it.brand}:${it.ip.trim()}" }
+                    current.copy(
+                        discoveredTvs = mergedVisible,
+                        allDiscoveredTvs = mergedAll,
+                        hiddenSavedTvCount = (mergedAll.size - mergedVisible.size).coerceAtLeast(0),
+                        isScanning = false
+                    )
                 } else {
-                    results
+                    val filtered = filterAlreadyAddedTvs(results, current.preferences.devices)
+                    current.copy(
+                        discoveredTvs = filtered,
+                        allDiscoveredTvs = results,
+                        hiddenSavedTvCount = (results.size - filtered.size).coerceAtLeast(0),
+                        isScanning = false
+                    )
                 }
-                current.copy(
-                    discoveredTvs = merged,
-                    isScanning = false
-                )
             }
         }
     }

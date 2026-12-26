@@ -81,6 +81,8 @@ import com.multitv.remote.ui.theme.brandPaletteFor
 @Composable
 fun SetupWizardScreen(
     discoveredTvs: List<DiscoveredTv>,
+    allDiscoveredTvs: List<DiscoveredTv> = discoveredTvs,
+    hiddenSavedTvCount: Int = 0,
     isScanning: Boolean,
     pairingState: PairingUiState,
     canClose: Boolean,
@@ -99,6 +101,7 @@ fun SetupWizardScreen(
     var showManualIp by remember { mutableStateOf(false) }
     var manualIp by remember { mutableStateOf("") }
     var manualBrand by remember { mutableStateOf(TvBrand.ANDROID_TV) }
+    var showAlreadyAdded by remember { mutableStateOf(false) }
 
     LaunchedEffect(pairingState) {
         if (pairingState is PairingUiState.Paired) {
@@ -181,6 +184,7 @@ fun SetupWizardScreen(
                 onSearchWifi = {
                     step = 2
                     showManualIp = false
+                    showAlreadyAdded = false
                     onScanNetwork(null)
                 },
                 onManualIp = {
@@ -191,6 +195,10 @@ fun SetupWizardScreen(
 
             2 -> StepRadarScan(
                 discoveredTvs = discoveredTvs,
+                allDiscoveredTvs = allDiscoveredTvs,
+                hiddenSavedTvCount = hiddenSavedTvCount,
+                showAlreadyAdded = showAlreadyAdded,
+                onToggleShowAlreadyAdded = { showAlreadyAdded = !showAlreadyAdded },
                 isScanning = isScanning,
                 showManualIp = showManualIp,
                 manualIp = manualIp,
@@ -254,6 +262,7 @@ fun SetupWizardScreen(
                 onAddAnother = {
                     selectedTv = null
                     pinInput = ""
+                    showAlreadyAdded = false
                     onResetPairing()
                     step = 2
                     onScanNetwork(null)
@@ -365,6 +374,10 @@ private fun StepWelcome(
 @Composable
 private fun StepRadarScan(
     discoveredTvs: List<DiscoveredTv>,
+    allDiscoveredTvs: List<DiscoveredTv>,
+    hiddenSavedTvCount: Int,
+    showAlreadyAdded: Boolean,
+    onToggleShowAlreadyAdded: () -> Unit,
     isScanning: Boolean,
     showManualIp: Boolean,
     manualIp: String,
@@ -378,6 +391,10 @@ private fun StepRadarScan(
     onSelectTv: (DiscoveredTv) -> Unit
 ) {
     val palette = LocalBrandPalette.current
+    val displayedTvs = if (showAlreadyAdded) allDiscoveredTvs else discoveredTvs
+    val visibleKeySet = remember(discoveredTvs) {
+        discoveredTvs.map { "${it.brand}:${it.ip.trim()}" }.toSet()
+    }
     val infiniteTransition = rememberInfiniteTransition(label = "radar")
     val pulse by infiniteTransition.animateFloat(
         initialValue = 0.75f,
@@ -438,30 +455,113 @@ private fun StepRadarScan(
             }
         }
 
-        if (discoveredTvs.isEmpty() && !isScanning) {
+        if (hiddenSavedTvCount > 0 && !isScanning) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xFF14151D),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    val noteText = if (showAlreadyAdded) {
+                        if (hiddenSavedTvCount == 1) "Mostrando 1 TV ya agregada"
+                        else "Mostrando $hiddenSavedTvCount TVs ya agregadas"
+                    } else {
+                        if (hiddenSavedTvCount == 1) "Se ocultó 1 TV ya agregada"
+                        else "Se ocultaron $hiddenSavedTvCount TVs ya agregadas"
+                    }
+                    Text(
+                        text = noteText,
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    )
+                    Surface(
+                        onClick = onToggleShowAlreadyAdded,
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (showAlreadyAdded) palette.accentDim else Color(0xFF20222E),
+                        border = BorderStroke(
+                            1.dp,
+                            if (showAlreadyAdded) palette.accent else Color.White.copy(alpha = 0.14f)
+                        )
+                    ) {
+                        Text(
+                            text = if (showAlreadyAdded) "Ocultar agregadas" else "Mostrar ya agregadas",
+                            color = if (showAlreadyAdded) Color.White else palette.accentBright,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        if (displayedTvs.isEmpty() && !isScanning) {
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = Color(0xFF14151D),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)),
+                border = BorderStroke(
+                    1.dp,
+                    if (hiddenSavedTvCount > 0 && !showAlreadyAdded) {
+                        StatusGreen.copy(alpha = 0.35f)
+                    } else {
+                        Color.White.copy(alpha = 0.1f)
+                    }
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text("No se detectaron TVs automáticamente", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    Text(
-                        "Asegúrate de que tu teléfono y tu TV estén en el mismo Wi-Fi o ingresa su IP local abajo.",
-                        color = TextSecondary,
-                        fontSize = 12.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
+                    if (hiddenSavedTvCount > 0 && !showAlreadyAdded) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = StatusGreen,
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Todas las TVs encontradas ya están agregadas",
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            text = "Si deseas re-vincular una TV existente, toca \"Mostrar ya agregadas\" arriba o ingresa su IP manualmente.",
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    } else {
+                        Text("No se detectaron TVs automáticamente", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(
+                            "Asegúrate de que tu teléfono y tu TV estén en el mismo Wi-Fi o ingresa su IP local abajo.",
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
                 }
             }
         } else {
-            discoveredTvs.forEach { tv ->
+            displayedTvs.forEach { tv ->
                 val tvPalette = brandPaletteFor(tv.brand)
+                val isAlreadySaved = showAlreadyAdded && "${tv.brand}:${tv.ip.trim()}" !in visibleKeySet
                 Surface(
                     onClick = { onSelectTv(tv) },
                     shape = RoundedCornerShape(18.dp),
@@ -484,14 +584,35 @@ private fun StepRadarScan(
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = tv.name.ifBlank { tv.brand.displayName },
-                                color = TextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = tv.name.ifBlank { tv.brand.displayName },
+                                    color = TextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (isAlreadySaved) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(StatusGreen.copy(alpha = 0.16f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = "Ya agregada",
+                                            color = StatusGreen,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
                             Text(
                                 text = "${tv.brand.displayName} · ${tv.ip}",
                                 color = tvPalette.accentBright,

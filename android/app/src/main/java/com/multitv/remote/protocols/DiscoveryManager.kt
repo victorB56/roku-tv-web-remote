@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.wifi.WifiManager
 import com.multitv.remote.data.model.DiscoveredTv
 import com.multitv.remote.data.model.TvBrand
+import com.multitv.remote.data.model.TvDevice
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -480,5 +481,22 @@ class DiscoveryManager(private val context: Context) {
             }
             null
         }.getOrNull()
+    }
+}
+
+fun normalizeMacAddress(mac: String): String =
+    mac.trim().replace(":", "").replace("-", "").uppercase()
+
+fun filterAlreadyAddedTvs(
+    discovered: List<DiscoveredTv>,
+    saved: List<TvDevice>
+): List<DiscoveredTv> {
+    if (discovered.isEmpty() || saved.isEmpty()) return discovered
+    val savedIps = saved.mapNotNull { it.ip.trim().takeIf { ip -> ip.isNotEmpty() } }.toSet()
+    val savedMacs = saved.mapNotNull { normalizeMacAddress(it.mac).takeIf { mac -> mac.isNotEmpty() } }.toSet()
+    return discovered.filterNot { tv ->
+        val ip = tv.ip.trim()
+        val mac = normalizeMacAddress(tv.mac)
+        (ip.isNotEmpty() && ip in savedIps) || (mac.isNotEmpty() && mac in savedMacs)
     }
 }
