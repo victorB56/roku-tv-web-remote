@@ -27,15 +27,18 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Dialpad
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
+import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.KeyboardVoice
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mouse
@@ -45,13 +48,17 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -71,6 +78,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.multitv.remote.data.model.MacroRecorderState
 import com.multitv.remote.data.model.RemoteKey
 import com.multitv.remote.data.model.TvBrand
 import com.multitv.remote.data.model.TvDevice
@@ -79,6 +87,7 @@ import com.multitv.remote.ui.components.TvSelectorPill
 import com.multitv.remote.ui.theme.LocalBrandPalette
 import com.multitv.remote.ui.theme.PowerGreen
 import com.multitv.remote.ui.theme.PowerRed
+import com.multitv.remote.ui.theme.SheetSurface
 import com.multitv.remote.ui.theme.TextPrimary
 import com.multitv.remote.ui.theme.TextSecondary
 import kotlin.math.abs
@@ -88,7 +97,11 @@ fun RemoteScreen(
     device: TvDevice?,
     liveState: TvLiveState,
     dialBuffer: String,
+    recorderState: MacroRecorderState = MacroRecorderState(),
     onOpenTvPicker: () -> Unit,
+    onOpenVoice: () -> Unit = {},
+    onSaveRecording: (String) -> Unit = {},
+    onCancelRecording: () -> Unit = {},
     onTogglePower: () -> Unit,
     onSendKey: (RemoteKey, String?) -> Unit,
     onSetVolume: (Int) -> Unit,
@@ -104,6 +117,8 @@ fun RemoteScreen(
     val brand = device?.brand ?: TvBrand.ANDROID_TV
     var useTrackpad by remember(device?.id) { mutableStateOf(false) }
     var numpadOpen by remember(device?.id) { mutableStateOf(false) }
+    var showSaveMacroDialog by remember { mutableStateOf(false) }
+    var recordedMacroName by remember { mutableStateOf("") }
 
     fun tapKey(key: RemoteKey, label: String? = null) {
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -117,11 +132,70 @@ fun RemoteScreen(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Header: Single TV Selector Pill + Power Vector Button
+        // Live Macro Recording Banner
+        if (recorderState.isRecording) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = PowerRed.copy(alpha = 0.2f),
+                border = BorderStroke(1.dp, PowerRed),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FiberManualRecord,
+                        contentDescription = null,
+                        tint = Color(0xFFF87171),
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "Grabando (${recorderState.recordedSteps.size} pasos)",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Surface(
+                        onClick = { showSaveMacroDialog = true },
+                        shape = RoundedCornerShape(10.dp),
+                        color = PowerGreen
+                    ) {
+                        Text(
+                            text = "Guardar",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Black,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                    Surface(
+                        onClick = onCancelRecording,
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color.Black.copy(alpha = 0.55f)
+                    ) {
+                        Box(modifier = Modifier.padding(5.dp)) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Cancelar grabación",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Header: Single TV Selector Pill + 1-Tap Voice + Power Vector Button
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             TvSelectorPill(
                 device = device,
@@ -130,6 +204,25 @@ fun RemoteScreen(
                 onClick = onOpenTvPicker,
                 modifier = Modifier.weight(1f)
             )
+            Surface(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onOpenVoice()
+                },
+                shape = RoundedCornerShape(16.dp),
+                color = palette.card,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier.size(44.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardVoice,
+                        contentDescription = "Voz y teclado",
+                        tint = palette.accentBright,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
             Button(
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -154,6 +247,57 @@ fun RemoteScreen(
                     fontWeight = FontWeight.ExtraBold
                 )
             }
+        }
+
+        if (showSaveMacroDialog) {
+            AlertDialog(
+                onDismissRequest = { showSaveMacroDialog = false },
+                containerColor = SheetSurface,
+                title = {
+                    Text("Guardar macro grabada", color = TextPrimary, fontWeight = FontWeight.Black)
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Se capturaron ${recorderState.recordedSteps.size} pasos con sus pausas reales.",
+                            color = TextSecondary,
+                            fontSize = 12.sp
+                        )
+                        OutlinedTextField(
+                            value = recordedMacroName,
+                            onValueChange = { recordedMacroName = it },
+                            label = { Text("Nombre", fontSize = 12.sp) },
+                            placeholder = { Text("Ej. Abrir mi canal favorito", fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = palette.accent,
+                                unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            onSaveRecording(recordedMacroName.ifBlank { "Mi Macro" })
+                            recordedMacroName = ""
+                            showSaveMacroDialog = false
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accent)
+                    ) {
+                        Text("Guardar", color = Color.White, fontWeight = FontWeight.ExtraBold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showSaveMacroDialog = false }) {
+                        Text("Seguir grabando", color = TextSecondary)
+                    }
+                }
+            )
         }
 
         // Adaptive Quick Action Strip

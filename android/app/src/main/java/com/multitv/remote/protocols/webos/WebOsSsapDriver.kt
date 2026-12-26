@@ -309,10 +309,18 @@ class WebOsSsapDriver(
                     val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
                     val title = obj["title"]?.jsonPrimitive?.contentOrNull?.ifBlank { id } ?: id
                     if (id.startsWith("com.webos.app.hdmi")) return@mapNotNull null
+                    val rawLarge = obj["largeIcon"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val rawIcon = obj["icon"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val pickedIcon = rawLarge.ifBlank { rawIcon }
+                    val resolvedIconUrl = when {
+                        pickedIcon.startsWith("https://") || pickedIcon.startsWith("http://") -> pickedIcon
+                        pickedIcon.startsWith("/") -> "https://${device.ip}:3001$pickedIcon"
+                        else -> null
+                    }
                     TvApp(
                         id = id,
                         name = title,
-                        iconUrl = null, // TV self-signed icon URLs require LAN TLS; Coil uses standard client
+                        iconUrl = resolvedIconUrl,
                         bgHex = lgAppColorHex(id, title),
                         abbr = title.take(2).uppercase()
                     )

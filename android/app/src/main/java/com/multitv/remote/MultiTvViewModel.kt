@@ -5,8 +5,15 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.multitv.remote.data.AppPreferences
 import com.multitv.remote.data.DeviceStore
+import com.multitv.remote.data.RcaRecorder
+import com.multitv.remote.data.model.DiagnosticIncident
 import com.multitv.remote.data.model.DiscoveredTv
+import com.multitv.remote.data.model.HomeScreenGuard
+import com.multitv.remote.data.model.MacroDefinition
+import com.multitv.remote.data.model.MacroRecorderState
+import com.multitv.remote.data.model.MacroStep
 import com.multitv.remote.data.model.RemoteKey
+import com.multitv.remote.data.model.SleepTimerState
 import com.multitv.remote.data.model.TvApp
 import com.multitv.remote.data.model.TvBrand
 import com.multitv.remote.data.model.TvDevice
@@ -28,8 +35,10 @@ import java.util.UUID
 enum class MainTab {
     REMOTE,
     APPS,
-    VOICE,
-    EASY
+    MACROS,
+    DIAGNOSTICS,
+    EASY,
+    VOICE
 }
 
 sealed class PairingUiState {
@@ -59,25 +68,52 @@ data class MultiTvUiState(
     val discoveredTvs: List<DiscoveredTv> = emptyList(),
     val isScanning: Boolean = false,
     val pairingState: PairingUiState = PairingUiState.Idle,
-    val dialBuffer: String = ""
+    val dialBuffer: String = "",
+    val runningMacroId: String? = null,
+    val runningMacroProgress: String? = null,
+    val recorderState: MacroRecorderState = MacroRecorderState(),
+    val sleepTimers: Map<String, SleepTimerState> = emptyMap(),
+    val sleepTimerTick: Long = 0L,
+    val incidents: List<DiagnosticIncident> = emptyList(),
+    val rttByDevice: Map<String, Long> = emptyMap(),
+    val isRediscovering: Boolean = false
 ) {
     val activeDevice: TvDevice?
         get() = preferences.activeDevice
+
+    val activeSleepTimer: SleepTimerState?
+        get() = activeDevice?.id?.let { sleepTimers[it] }
+
+    val activeRttMs: Long?
+        get() = activeDevice?.id?.let { rttByDevice[it] }
 }
 
 class MultiTvViewModel(application: Application) : AndroidViewModel(application) {
 
     private val deviceStore = DeviceStore(application.applicationContext)
     private val registry = TvDriverRegistry(application.applicationContext)
+    private val rcaRecorder = RcaRecorder()
 
     private val _uiState = MutableStateFlow(MultiTvUiState())
     val uiState: StateFlow<MultiTvUiState> = _uiState.asStateFlow()
 
     private var toastJob: Job? = null
     private var refreshJob: Job? = null
+    private var macroJob: Job? = null
+    private val sleepTimerJobs = mutableMapOf<String, Job>()
     private var lastLoadedDeviceId: String? = null
 
     init {
+        viewModelScope.launch {
+            rcaRecorder.incidents.collect { inc ->
+                _uiState.update { it.copy(incidents = inc) }
+            }
+        }
+        viewModelScope.launch {
+            rcaRecorder.rttByDevice.collect { rtts ->
+                _uiState.update { it.copy(rttByDevice = rtts) }
+            }
+        }
         viewModelScope.launch {
             deviceStore.preferencesFlow.collect { prefs ->
                 val active = prefs.activeDevice
@@ -180,12 +216,17 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
         refreshJob = viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isLoadingApps = true) }
 
+            val startedMs = System.currentTimeMillis()
             val liveResult = runCatching { registry.getLiveState(device) }.getOrNull()
+            val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
             val live = liveResult?.getOrNull() ?: TvLiveState(
                 online = false,
                 poweredOn = false,
                 activeInput = device.activeInput.ifBlank { null }
             )
+            if (live.online) {
+                rcaRecorder.setRttMs(device.id, elapsedMs)
+            }
 
             val appsResult = runCatching { registry.getApps(device) }.getOrNull()
             val rawApps = appsResult?.getOrNull().orEmpty().ifEmpty { fallbackAppsFor(device.brand) }
@@ -214,12 +255,30 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
 
     fun sendKey(key: RemoteKey, toastLabel: String? = null) {
         val device = _uiState.value.activeDevice ?: return
+        if (_uiState.value.recorderState.isRecording) {
+            val now = System.currentTimeMillis()
+            _uiState.update { current ->
+                val rec = current.recorderState
+                val delta = rec.lastKeyTimestampMs?.let { (now - it).coerceIn(200L, 3000L) } ?: 350L
+                val updatedSteps = rec.recordedSteps + MacroStep(key = key, delayMs = delta)
+                current.copy(
+                    recorderState = rec.copy(
+                        recordedSteps = updatedSteps,
+                        lastKeyTimestampMs = now
+                    )
+                )
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
+            val startedMs = System.currentTimeMillis()
             val result = registry.sendKey(device, key)
             if (result.isSuccess) {
+                rcaRecorder.setRttMs(device.id, (System.currentTimeMillis() - startedMs).coerceAtLeast(1L))
                 if (toastLabel != null) showToast(toastLabel)
                 updateOptimisticStateForKey(key)
             } else {
+                val errMsg = result.exceptionOrNull()?.message ?: "Sin respuesta"
+                rcaRecorder.record(RcaRecorder.commandFailed(device.brand, device.room, key.name, errMsg))
                 showToast("Sin respuesta de ${device.room}")
             }
         }
@@ -604,6 +663,256 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun runMacro(macro: MacroDefinition) {
+        val device = _uiState.value.activeDevice ?: return
+        if (_uiState.value.runningMacroId == macro.id) {
+            abortMacro()
+            return
+        }
+        if (HomeScreenGuard.shouldBlock(device, _uiState.value.liveState, macro)) {
+            rcaRecorder.record(RcaRecorder.macroGuardRokuHome(macro.name, device.room))
+            showToast("🛡 Bloqueada en Roku Home: abre una app primero")
+            return
+        }
+        macroJob?.cancel()
+        macroJob = viewModelScope.launch(Dispatchers.IO) {
+            val total = macro.steps.size
+            _uiState.update {
+                it.copy(runningMacroId = macro.id, runningMacroProgress = "Paso 1/$total")
+            }
+            try {
+                macro.steps.forEachIndexed { idx, step ->
+                    _uiState.update {
+                        it.copy(runningMacroProgress = "Paso ${idx + 1}/$total · ${step.key.name}")
+                    }
+                    val res = registry.sendKey(device, step.key)
+                    if (res.isFailure) {
+                        val msg = res.exceptionOrNull()?.message ?: "Error enviando ${step.key.name}"
+                        rcaRecorder.record(RcaRecorder.commandFailed(device.brand, device.room, macro.name, msg))
+                        showToast("Macro falló en paso ${idx + 1}")
+                        return@launch
+                    }
+                    if (idx + 1 < total && step.delayMs > 0L) {
+                        delay(step.delayMs.coerceIn(100L, 5000L))
+                    }
+                }
+                showToast("✓ Macro '${macro.name}' completada")
+            } finally {
+                _uiState.update {
+                    if (it.runningMacroId == macro.id) {
+                        it.copy(runningMacroId = null, runningMacroProgress = null)
+                    } else it
+                }
+            }
+        }
+    }
+
+    fun abortMacro() {
+        macroJob?.cancel()
+        macroJob = null
+        _uiState.update { it.copy(runningMacroId = null, runningMacroProgress = null) }
+        showToast("⏹ Macro detenida")
+    }
+
+    fun startMacroRecording() {
+        _uiState.update {
+            it.copy(
+                activeTab = MainTab.REMOTE,
+                recorderState = MacroRecorderState(
+                    isRecording = true,
+                    recordedSteps = emptyList(),
+                    lastKeyTimestampMs = null
+                )
+            )
+        }
+        showToast("⏺ Grabando — pulsa teclas en el control")
+    }
+
+    fun cancelMacroRecording() {
+        _uiState.update { it.copy(recorderState = MacroRecorderState()) }
+        showToast("Grabación cancelada")
+    }
+
+    fun saveRecordedMacro(name: String, icon: String = "⚡", brandOnly: Boolean = true) {
+        val steps = _uiState.value.recorderState.recordedSteps
+        val cleanName = name.trim().ifBlank { "Mi Macro" }
+        if (steps.isEmpty()) {
+            showToast("Graba al menos 1 tecla antes de guardar")
+            return
+        }
+        val brand = if (brandOnly) _uiState.value.activeDevice?.brand else null
+        val macro = MacroDefinition(
+            id = "custom-${UUID.randomUUID()}",
+            name = cleanName,
+            icon = icon.ifBlank { "⚡" },
+            brandFilter = brand,
+            steps = steps,
+            isBuiltIn = false
+        )
+        viewModelScope.launch {
+            deviceStore.upsertMacro(macro)
+            _uiState.update {
+                it.copy(
+                    recorderState = MacroRecorderState(),
+                    activeTab = MainTab.MACROS
+                )
+            }
+            showToast("✓ Macro '$cleanName' guardada")
+        }
+    }
+
+    fun saveCustomMacro(name: String, icon: String, keys: List<RemoteKey>, delayMs: Long, brandOnly: Boolean) {
+        val cleanName = name.trim().ifBlank { "Nueva Macro" }
+        if (keys.isEmpty()) {
+            showToast("Agrega al menos 1 tecla a la macro")
+            return
+        }
+        val brand = if (brandOnly) _uiState.value.activeDevice?.brand else null
+        val macro = MacroDefinition(
+            id = "custom-${UUID.randomUUID()}",
+            name = cleanName,
+            icon = icon.ifBlank { "⚡" },
+            brandFilter = brand,
+            steps = keys.map { MacroStep(it, delayMs.coerceIn(150L, 3000L)) },
+            isBuiltIn = false
+        )
+        viewModelScope.launch {
+            deviceStore.upsertMacro(macro)
+            showToast("✓ Macro '$cleanName' creada")
+        }
+    }
+
+    fun deleteMacro(macroId: String) {
+        if (_uiState.value.runningMacroId == macroId) abortMacro()
+        viewModelScope.launch {
+            deviceStore.deleteMacro(macroId)
+            showToast("Macro eliminada")
+        }
+    }
+
+    fun resetBuiltInMacros() {
+        viewModelScope.launch {
+            deviceStore.resetBuiltInMacros()
+            showToast("↺ Macros de fábrica restauradas")
+        }
+    }
+
+    fun startSleepTimer(minutes: Int) {
+        val device = _uiState.value.activeDevice ?: return
+        if (minutes <= 0) {
+            cancelSleepTimer()
+            return
+        }
+        sleepTimerJobs[device.id]?.cancel()
+        val endsAt = System.currentTimeMillis() + minutes * 60_000L
+        val timerState = SleepTimerState(device.id, endsAt, minutes)
+        _uiState.update { it.copy(sleepTimers = it.sleepTimers + (device.id to timerState)) }
+        showToast("⏱ ${device.room} se apagará en $minutes min")
+
+        sleepTimerJobs[device.id] = viewModelScope.launch(Dispatchers.IO) {
+            while (System.currentTimeMillis() < endsAt) {
+                delay(1000L)
+                _uiState.update { it.copy(sleepTimerTick = System.currentTimeMillis()) }
+            }
+            val res = registry.sendKey(device, RemoteKey.POWER_OFF)
+            if (res.isFailure) {
+                rcaRecorder.record(
+                    RcaRecorder.commandFailed(
+                        device.brand,
+                        device.room,
+                        "SleepTimer PowerOff",
+                        res.exceptionOrNull()?.message ?: "Timeout"
+                    )
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    sleepTimers = it.sleepTimers - device.id,
+                    liveState = if (it.activeDevice?.id == device.id) {
+                        it.liveState.copy(poweredOn = false)
+                    } else it.liveState
+                )
+            }
+            showToast("⏱ Temporizador completado: ${device.room} apagada")
+        }
+    }
+
+    fun cancelSleepTimer() {
+        val device = _uiState.value.activeDevice ?: return
+        sleepTimerJobs.remove(device.id)?.cancel()
+        _uiState.update { it.copy(sleepTimers = it.sleepTimers - device.id) }
+        showToast("Temporizador cancelado")
+    }
+
+    fun probeActiveDeviceRtt() {
+        val device = _uiState.value.activeDevice ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val started = System.currentTimeMillis()
+            val res = runCatching { registry.getLiveState(device) }.getOrNull()
+            val rtt = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+            val live = res?.getOrNull()
+            if (live != null && live.online) {
+                rcaRecorder.setRttMs(device.id, rtt)
+                rcaRecorder.record(RcaRecorder.discoveryOk(device.room, device.brand, rtt))
+                _uiState.update {
+                    if (it.activeDevice?.id == device.id) it.copy(liveState = live) else it
+                }
+                showToast("✓ ${device.room} en línea ($rtt ms)")
+            } else {
+                val err = res?.exceptionOrNull()?.message ?: "Sin respuesta en ${device.ip}"
+                rcaRecorder.record(RcaRecorder.commandFailed(device.brand, device.room, "Ping/Estado", err))
+                showToast("Sin respuesta de ${device.room}")
+            }
+        }
+    }
+
+    fun rediscoverActiveDevice() {
+        val device = _uiState.value.activeDevice ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isRediscovering = true) }
+            val started = System.currentTimeMillis()
+            val found = runCatching { registry.discoveryManager.discoverAll() }.getOrDefault(emptyList())
+            val rtt = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+            val match = found.firstOrNull {
+                it.brand == device.brand &&
+                    (it.ip == device.ip ||
+                        (device.mac.isNotBlank() && it.mac.equals(device.mac, ignoreCase = true)) ||
+                        it.name.equals(device.name, ignoreCase = true))
+            } ?: found.firstOrNull { it.brand == device.brand }
+
+            if (match != null) {
+                if (match.ip != device.ip || (device.mac.isBlank() && match.mac.isNotBlank())) {
+                    deviceStore.updateDeviceIp(device.id, match.ip, match.mac.ifBlank { null })
+                    rcaRecorder.record(RcaRecorder.dhcpIpHealed(device.room, device.brand))
+                    showToast("✓ IP actualizada automáticamente a ${match.ip}")
+                } else {
+                    rcaRecorder.setRttMs(device.id, rtt)
+                    rcaRecorder.record(RcaRecorder.discoveryOk(device.room, device.brand, rtt))
+                    showToast("✓ TV encontrada en ${match.ip}")
+                }
+                refreshActiveDeviceState(device.copy(ip = match.ip, mac = match.mac.ifBlank { device.mac }))
+            } else {
+                rcaRecorder.record(
+                    RcaRecorder.commandFailed(
+                        device.brand,
+                        device.room,
+                        "Redescubrir TV",
+                        "No se encontró ninguna ${device.brand.displayName} encendida en tu Wi-Fi."
+                    )
+                )
+                showToast("No se encontró ${device.room} en Wi-Fi")
+            }
+            _uiState.update { it.copy(isRediscovering = false) }
+        }
+    }
+
+    fun clearIncidents() {
+        rcaRecorder.clear()
+        showToast("Bitácora RCA limpiada")
+    }
+
+    fun buildSanitizedRcaReport(): String = rcaRecorder.formatSanitizedReport()
+
     fun showToast(message: String) {
         toastJob?.cancel()
         _uiState.update { it.copy(toastMessage = message) }
@@ -674,6 +983,8 @@ class MultiTvViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        macroJob?.cancel()
+        sleepTimerJobs.values.forEach { it.cancel() }
         registry.close()
     }
 }

@@ -29,8 +29,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.KeyboardVoice
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.SettingsRemote
+import coil.Coil
+import coil.ImageLoader
+import com.multitv.remote.protocols.createLanOkHttpClient
+import com.multitv.remote.ui.diagnostics.DiagnosticsScreen
+import com.multitv.remote.ui.macros.MacrosScreen
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -71,6 +77,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Enable self-signed LAN TLS strictly for RFC-1918 private IPs so LG webOS (:3001) and Fire TV (:8080) app icons load cleanly
+        Coil.setImageLoader(
+            ImageLoader.Builder(applicationContext)
+                .okHttpClient {
+                    createLanOkHttpClient(
+                        connectTimeoutMs = 3_000L,
+                        readTimeoutMs = 5_000L,
+                        writeTimeoutMs = 3_000L
+                    )
+                }
+                .crossfade(true)
+                .build()
+        )
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.BLACK),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.BLACK)
@@ -143,7 +162,11 @@ private fun MultiTvAppRoot(viewModel: MultiTvViewModel) {
                                 device = activeDevice,
                                 liveState = state.liveState,
                                 dialBuffer = state.dialBuffer,
+                                recorderState = state.recorderState,
                                 onOpenTvPicker = { showTvPicker = true },
+                                onOpenVoice = { viewModel.selectTab(MainTab.VOICE) },
+                                onSaveRecording = { name -> viewModel.saveRecordedMacro(name) },
+                                onCancelRecording = { viewModel.cancelMacroRecording() },
                                 onTogglePower = { viewModel.togglePower() },
                                 onSendKey = { key, label -> viewModel.sendKey(key, label) },
                                 onSetVolume = { vol -> viewModel.setVolume(vol) },
@@ -164,6 +187,42 @@ private fun MultiTvAppRoot(viewModel: MultiTvViewModel) {
                                 onLaunchApp = { app -> viewModel.launchApp(app) },
                                 onSwapApps = { a, b -> viewModel.swapApps(a, b) },
                                 onToggleFavorite = { appId -> viewModel.toggleFavorite(appId) }
+                            )
+
+                            MainTab.MACROS -> MacrosScreen(
+                                device = activeDevice,
+                                liveState = state.liveState,
+                                macros = state.preferences.macros,
+                                runningMacroId = state.runningMacroId,
+                                runningMacroProgress = state.runningMacroProgress,
+                                activeSleepTimer = state.activeSleepTimer,
+                                sleepTimerTick = state.sleepTimerTick,
+                                onOpenTvPicker = { showTvPicker = true },
+                                onRunMacro = { macro -> viewModel.runMacro(macro) },
+                                onAbortMacro = { viewModel.abortMacro() },
+                                onStartRecording = { viewModel.startMacroRecording() },
+                                onCreateMacro = { name, icon, keys, delayMs, brandOnly ->
+                                    viewModel.saveCustomMacro(name, icon, keys, delayMs, brandOnly)
+                                },
+                                onDeleteMacro = { id -> viewModel.deleteMacro(id) },
+                                onResetBuiltIns = { viewModel.resetBuiltInMacros() },
+                                onStartSleepTimer = { mins -> viewModel.startSleepTimer(mins) },
+                                onCancelSleepTimer = { viewModel.cancelSleepTimer() }
+                            )
+
+                            MainTab.DIAGNOSTICS -> DiagnosticsScreen(
+                                device = activeDevice,
+                                liveState = state.liveState,
+                                rttMs = state.activeRttMs,
+                                isRediscovering = state.isRediscovering,
+                                incidents = state.incidents,
+                                onOpenTvPicker = { showTvPicker = true },
+                                onProbeRtt = { viewModel.probeActiveDeviceRtt() },
+                                onRediscover = { viewModel.rediscoverActiveDevice() },
+                                onRePair = { viewModel.openSetupWizard() },
+                                onClearIncidents = { viewModel.clearIncidents() },
+                                onCopyReport = { viewModel.buildSanitizedRcaReport() },
+                                onToast = { msg -> viewModel.showToast(msg) }
                             )
 
                             MainTab.VOICE -> VoiceKeyboardScreen(
@@ -281,7 +340,8 @@ private fun BottomNavigationBar(
     val items = listOf(
         Triple(MainTab.REMOTE, "Control", Icons.Rounded.SettingsRemote),
         Triple(MainTab.APPS, "Apps", Icons.Rounded.Apps),
-        Triple(MainTab.VOICE, "Voz", Icons.Rounded.KeyboardVoice),
+        Triple(MainTab.MACROS, "Macros", Icons.Rounded.Bolt),
+        Triple(MainTab.DIAGNOSTICS, "Salud", Icons.Rounded.MonitorHeart),
         Triple(MainTab.EASY, "Fácil", Icons.Rounded.AccessibilityNew)
     )
 

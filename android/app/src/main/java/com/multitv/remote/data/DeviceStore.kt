@@ -8,6 +8,8 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.multitv.remote.data.model.DefaultMacros
+import com.multitv.remote.data.model.MacroDefinition
 import com.multitv.remote.data.model.TvDevice
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -24,7 +26,8 @@ private val Context.multiTvDataStore: DataStore<Preferences> by preferencesDataS
 data class AppPreferences(
     val devices: List<TvDevice> = emptyList(),
     val activeDeviceId: String? = null,
-    val easyModeEnabled: Boolean = false
+    val easyModeEnabled: Boolean = false,
+    val macros: List<MacroDefinition> = DefaultMacros.seed()
 ) {
     val activeDevice: TvDevice?
         get() = devices.firstOrNull { it.id == activeDeviceId } ?: devices.firstOrNull()
@@ -42,6 +45,7 @@ class DeviceStore(private val context: Context) {
         val DEVICES_JSON = stringPreferencesKey("devices_json")
         val ACTIVE_DEVICE_ID = stringPreferencesKey("active_device_id")
         val EASY_MODE_ENABLED = booleanPreferencesKey("easy_mode_enabled")
+        val MACROS_JSON = stringPreferencesKey("macros_json")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.multiTvDataStore.data
@@ -173,6 +177,39 @@ class DeviceStore(private val context: Context) {
         updateDevice(deviceId) { it.copy(easyAppsLimit = limit.coerceAtLeast(0)) }
     }
 
+    suspend fun updateDeviceIp(deviceId: String, newIp: String, newMac: String? = null) {
+        updateDevice(deviceId) { device ->
+            device.copy(
+                ip = newIp,
+                mac = if (!newMac.isNullOrBlank()) newMac else device.mac
+            )
+        }
+    }
+
+    suspend fun upsertMacro(macro: MacroDefinition) {
+        context.multiTvDataStore.edit { prefs ->
+            val current = decodeMacros(prefs[Keys.MACROS_JSON]).toMutableList()
+            val idx = current.indexOfFirst { it.id == macro.id }
+            if (idx >= 0) current[idx] = macro else current.add(0, macro)
+            prefs[Keys.MACROS_JSON] = json.encodeToString(current)
+        }
+    }
+
+    suspend fun deleteMacro(macroId: String) {
+        context.multiTvDataStore.edit { prefs ->
+            val updated = decodeMacros(prefs[Keys.MACROS_JSON]).filterNot { it.id == macroId }
+            prefs[Keys.MACROS_JSON] = json.encodeToString(updated)
+        }
+    }
+
+    suspend fun resetBuiltInMacros() {
+        context.multiTvDataStore.edit { prefs ->
+            val custom = decodeMacros(prefs[Keys.MACROS_JSON]).filterNot { it.isBuiltIn }
+            val merged = DefaultMacros.seed() + custom
+            prefs[Keys.MACROS_JSON] = json.encodeToString(merged)
+        }
+    }
+
     private suspend fun updateDevice(
         deviceId: String,
         transform: (TvDevice) -> TvDevice
@@ -194,8 +231,15 @@ class DeviceStore(private val context: Context) {
         return AppPreferences(
             devices = devices,
             activeDeviceId = activeId,
-            easyModeEnabled = prefs[Keys.EASY_MODE_ENABLED] ?: false
+            easyModeEnabled = prefs[Keys.EASY_MODE_ENABLED] ?: false,
+            macros = decodeMacros(prefs[Keys.MACROS_JSON])
         )
+    }
+
+    private fun decodeMacros(raw: String?): List<MacroDefinition> {
+        if (raw == null) return DefaultMacros.seed()
+        return runCatching { json.decodeFromString<List<MacroDefinition>>(raw) }
+            .getOrDefault(DefaultMacros.seed())
     }
 
     private fun decodeDevices(raw: String?): List<TvDevice> {

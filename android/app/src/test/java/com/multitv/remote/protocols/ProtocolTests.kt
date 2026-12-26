@@ -1,6 +1,12 @@
 package com.multitv.remote.protocols
 
+import com.multitv.remote.data.RcaRecorder
+import com.multitv.remote.data.model.DefaultMacros
+import com.multitv.remote.data.model.HomeScreenGuard
 import com.multitv.remote.data.model.RemoteKey
+import com.multitv.remote.data.model.TvBrand
+import com.multitv.remote.data.model.TvDevice
+import com.multitv.remote.data.model.TvLiveState
 import com.multitv.remote.protocols.androidtv.AndroidTvProto
 import com.multitv.remote.protocols.webos.WebOsSsapDriver
 import kotlinx.serialization.json.int
@@ -208,5 +214,36 @@ class ProtocolTests {
         assertFalse(manifest.containsKey("signed"))
         assertFalse(payload.containsKey("signatures"))
         assertFalse(payload.containsKey("signed"))
+    }
+
+    @Test
+    fun homeScreenGuard_blocksInfoMacroOnlyOnRokuHome() {
+        val rokuDevice = TvDevice(id = "r1", room = "Sala", name = "Roku TV", brand = TvBrand.ROKU, ip = "192.168.1.10")
+        val lgDevice = TvDevice(id = "l1", room = "Sala", name = "LG TV", brand = TvBrand.LG_WEBOS, ip = "192.168.1.11")
+        val nightMacro = DefaultMacros.seed().first { it.id == "builtin-roku-night" }
+        val muteMacro = DefaultMacros.seed().first { it.id == "builtin-mute-pause" }
+
+        assertTrue(HomeScreenGuard.shouldBlock(rokuDevice, TvLiveState(activeApp = "Roku"), nightMacro))
+        assertTrue(HomeScreenGuard.shouldBlock(rokuDevice, TvLiveState(activeApp = "Roku Home"), nightMacro))
+        assertFalse(HomeScreenGuard.shouldBlock(rokuDevice, TvLiveState(activeApp = "Netflix"), nightMacro))
+        assertFalse(HomeScreenGuard.shouldBlock(rokuDevice, TvLiveState(activeApp = "Roku"), muteMacro))
+        assertFalse(HomeScreenGuard.shouldBlock(lgDevice, TvLiveState(activeApp = "Roku"), nightMacro))
+    }
+
+    @Test
+    fun rcaRecorder_keepsBoundedRingBufferAndFormatsSanitizedReport() {
+        val recorder = RcaRecorder(maxEntries = 3)
+        repeat(5) { idx ->
+            recorder.record(RcaRecorder.discoveryOk("Sala", TvBrand.ROKU, (idx + 1) * 10L))
+        }
+        assertEquals(3, recorder.incidents.value.size)
+
+        recorder.record(RcaRecorder.commandFailed(TvBrand.ROKU, "Sala", "Info", "HTTP 403 Forbidden"))
+        assertEquals("ROKU_ECP_LIMITED", recorder.incidents.value.first().code)
+        val report = recorder.formatSanitizedReport()
+        assertTrue(report.contains("ROKU_ECP_LIMITED"))
+
+        recorder.clear()
+        assertTrue(recorder.incidents.value.isEmpty())
     }
 }

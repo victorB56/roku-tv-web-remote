@@ -161,3 +161,141 @@ data class TvLiveState(
     val activeApp: String? = null,
     val activeInput: String? = null
 )
+
+@Serializable
+data class MacroStep(
+    val key: RemoteKey,
+    val delayMs: Long = 350L
+)
+
+@Serializable
+data class MacroDefinition(
+    val id: String,
+    val name: String,
+    val icon: String = "⚡",
+    val brandFilter: TvBrand? = null,
+    val steps: List<MacroStep>,
+    val isBuiltIn: Boolean = false
+) {
+    fun usesInfoKey(): Boolean = steps.any { it.key == RemoteKey.INFO }
+}
+
+data class SleepTimerState(
+    val deviceId: String,
+    val endsAtEpochMs: Long,
+    val durationMinutes: Int
+) {
+    fun remainingSeconds(nowMs: Long = System.currentTimeMillis()): Long =
+        ((endsAtEpochMs - nowMs) / 1000L).coerceAtLeast(0L)
+}
+
+data class MacroRecorderState(
+    val isRecording: Boolean = false,
+    val recordedSteps: List<MacroStep> = emptyList(),
+    val lastKeyTimestampMs: Long? = null
+)
+
+@Serializable
+enum class DiagnosticSeverity { INFO, WARNING, ERROR }
+
+@Serializable
+enum class DiagnosticLayer {
+    NETWORK,
+    ROKU_ECP,
+    LG_WEBOS,
+    FIRE_TV,
+    ANDROID_TV,
+    MACRO_GUARD,
+    STORAGE
+}
+
+@Serializable
+data class DiagnosticIncident(
+    val id: String,
+    val code: String,
+    val layer: DiagnosticLayer,
+    val severity: DiagnosticSeverity,
+    val rootCause: String,
+    val evidence: String,
+    val remediation: String,
+    val timestampMs: Long = System.currentTimeMillis(),
+    val deviceRoom: String? = null
+)
+
+object DefaultMacros {
+    fun seed(): List<MacroDefinition> = listOf(
+        MacroDefinition(
+            id = "builtin-roku-night",
+            name = "Brillo Noche (Más oscuro)",
+            icon = "🌙",
+            brandFilter = TvBrand.ROKU,
+            steps = listOf(
+                MacroStep(RemoteKey.INFO, 750L),
+                MacroStep(RemoteKey.DOWN, 320L),
+                MacroStep(RemoteKey.SELECT, 450L),
+                MacroStep(RemoteKey.LEFT, 280L),
+                MacroStep(RemoteKey.LEFT, 280L),
+                MacroStep(RemoteKey.BACK, 250L)
+            ),
+            isBuiltIn = true
+        ),
+        MacroDefinition(
+            id = "builtin-roku-day",
+            name = "Brillo Día (Normal)",
+            icon = "☀️",
+            brandFilter = TvBrand.ROKU,
+            steps = listOf(
+                MacroStep(RemoteKey.INFO, 750L),
+                MacroStep(RemoteKey.DOWN, 320L),
+                MacroStep(RemoteKey.SELECT, 450L),
+                MacroStep(RemoteKey.RIGHT, 280L),
+                MacroStep(RemoteKey.RIGHT, 280L),
+                MacroStep(RemoteKey.BACK, 250L)
+            ),
+            isBuiltIn = true
+        ),
+        MacroDefinition(
+            id = "builtin-webos-audio-only",
+            name = "Solo Audio (Apagar pantalla)",
+            icon = "🌙",
+            brandFilter = TvBrand.LG_WEBOS,
+            steps = listOf(
+                MacroStep(RemoteKey.SCREEN_OFF, 250L)
+            ),
+            isBuiltIn = true
+        ),
+        MacroDefinition(
+            id = "builtin-androidtv-guide",
+            name = "Guía Rápida de Canales",
+            icon = "📺",
+            brandFilter = TvBrand.ANDROID_TV,
+            steps = listOf(
+                MacroStep(RemoteKey.GUIDE, 250L)
+            ),
+            isBuiltIn = true
+        ),
+        MacroDefinition(
+            id = "builtin-mute-pause",
+            name = "Pausar y Silenciar",
+            icon = "🔇",
+            brandFilter = null,
+            steps = listOf(
+                MacroStep(RemoteKey.PLAY_PAUSE, 250L),
+                MacroStep(RemoteKey.MUTE, 200L)
+            ),
+            isBuiltIn = true
+        )
+    )
+}
+
+object HomeScreenGuard {
+    fun isRokuHome(activeApp: String?): Boolean {
+        if (activeApp.isNullOrBlank()) return false
+        val lower = activeApp.lowercase()
+        return lower == "roku" || lower.contains("roku home") || lower.contains("dynamic menu")
+    }
+
+    fun shouldBlock(device: TvDevice, liveState: TvLiveState, macro: MacroDefinition): Boolean {
+        return device.brand == TvBrand.ROKU && macro.usesInfoKey() && isRokuHome(liveState.activeApp)
+    }
+}
